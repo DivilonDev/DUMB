@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   wait-for-previous-release:
+    if: github.repository == 'I-am-PUID-0/DUMB'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -36,6 +37,7 @@ jobs:
 
   release-please:
     needs: wait-for-previous-release
+    if: github.repository == 'I-am-PUID-0/DUMB'
     runs-on: ubuntu-latest
     steps:
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
