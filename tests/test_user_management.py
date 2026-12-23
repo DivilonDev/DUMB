@@ -60,84 +60,43 @@ class UserManagementSecurityTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_existing_user_rechecks_config_ownership_on_startup(self):
-        values = {
-            "dumb": {"log_dir": "/log"},
-            "rclone": {
-                "instances": {"remote": {"enabled": True, "mount_dir": "/rclone"}}
-            },
-        }
         with (
-            patch.object(
-                user_management,
-                "config",
-                types.SimpleNamespace(
-                    get=lambda key, default=None: values.get(key, default)
-                ),
-            ),
             patch.object(user_management.grp, "getgrgid"),
             patch.object(
                 user_management.pwd,
                 "getpwnam",
                 return_value=types.SimpleNamespace(pw_uid=1000, pw_gid=1000),
             ),
-            patch.object(user_management.os.path, "exists", return_value=True),
-            patch.object(user_management.os, "makedirs") as ensure_directory,
-            patch.object(
-                user_management.os,
-                "stat",
-                return_value=types.SimpleNamespace(st_uid=2000, st_gid=2000),
-            ),
-            patch.object(user_management.os, "chown"),
             patch.object(
                 user_management, "ensure_gpu_group_membership"
             ) as reconcile_groups,
-            patch.object(
-                user_management, "chown_recursive", return_value=(True, None)
-            ) as recursive_chown,
-            patch.object(
-                user_management, "chown_single", return_value=(True, None)
-            ) as mount_directory_chown,
+            patch.object(user_management.os, "makedirs") as ensure_directory,
+            patch.object(user_management.os, "stat") as stat_path,
+            patch.object(user_management.os, "chown") as chown_path,
+            patch.object(user_management, "chown_recursive") as recursive_chown,
+            patch.object(user_management, "chown_single") as mount_directory_chown,
             patch.object(
                 user_management,
                 "chown_startup_directory",
                 return_value=(True, None),
             ) as startup_chown,
-            patch.object(user_management, "_prepare_managed_cli_runtime"),
+            patch.object(
+                user_management, "_prepare_managed_cli_runtime"
+            ) as prepare_runtime,
             patch.object(user_management, "migrate_symlinks") as migrate,
         ):
             user_management.create_system_user()
             user_management.create_system_user()
 
         self.assertEqual(reconcile_groups.call_count, 2)
-        self.assertEqual(
-            sum(
-                call.args == ("/home/DUMB",) and call.kwargs == {"exist_ok": True}
-                for call in ensure_directory.call_args_list
-            ),
-            2,
-        )
-        self.assertEqual(
-            sum(
-                call.args == ("/log", 1000, 1000)
-                for call in recursive_chown.call_args_list
-            ),
-            2,
-        )
+        ensure_directory.assert_not_called()
+        stat_path.assert_not_called()
+        chown_path.assert_not_called()
+        recursive_chown.assert_not_called()
+        mount_directory_chown.assert_not_called()
         self.assertEqual(startup_chown.call_count, 2)
+        self.assertEqual(prepare_runtime.call_count, 2)
         self.assertEqual(migrate.call_count, 2)
-        rclone_calls = [
-            call
-            for call in mount_directory_chown.call_args_list
-            if call.args[0] == "/rclone"
-        ]
-        self.assertEqual(len(rclone_calls), 2)
-        self.assertEqual(
-            [call.args for call in rclone_calls],
-            [("/rclone", 1000, 1000), ("/rclone", 1000, 1000)],
-        )
-        self.assertFalse(
-            any(call.args[0] == "/rclone" for call in recursive_chown.call_args_list)
-        )
 
     def test_existing_user_with_changed_ids_fails_with_actionable_error(self):
         for puid, pgid in ((1001, 1000), (1000, 1002), (1001, 1002)):
@@ -223,21 +182,25 @@ class UserManagementSecurityTests(unittest.TestCase):
             patch.object(
                 user_management.pwd,
                 "getpwnam",
-                return_value=types.SimpleNamespace(pw_uid=1000, pw_gid=1000),
+                side_effect=KeyError,
             ),
             patch.object(user_management.os, "makedirs"),
             patch.object(user_management.os, "chown"),
-            patch.object(
-                user_management.os,
-                "stat",
-                return_value=types.SimpleNamespace(st_uid=1000, st_gid=1000),
-            ),
             patch.object(user_management, "ensure_gpu_group_membership"),
             patch.object(
                 user_management,
                 "chown_recursive",
-                return_value=(False, "log ownership denied"),
+                side_effect=lambda path, *_args, **_kwargs: (
+                    (
+                        False,
+                        "log ownership denied",
+                    )
+                    if path == "/log"
+                    else (True, None)
+                ),
             ),
+            patch.object(user_management, "chown_single", return_value=(True, None)),
+            patch.object(user_management, "_mounted_paths", return_value=set()),
             patch.object(
                 user_management,
                 "chown_startup_directory",
@@ -245,6 +208,12 @@ class UserManagementSecurityTests(unittest.TestCase):
             ) as config_chown,
             patch.object(user_management, "_prepare_managed_cli_runtime"),
             patch.object(user_management, "migrate_symlinks") as migrate,
+            patch("builtins.open", mock_open()),
+            patch.object(
+                user_management, "_generate_user_password", return_value="secret"
+            ),
+            patch.object(user_management, "_hash_user_password", return_value="hash"),
+            patch.object(user_management, "_set_user_password"),
             self.assertRaisesRegex(RuntimeError, "log ownership denied"),
         ):
             user_management.create_system_user()
@@ -471,10 +440,20 @@ class UserManagementSecurityTests(unittest.TestCase):
     def test_chown_single_changes_symlink_ownership_without_following_target(self):
         path = "/managed/link"
         original = types.SimpleNamespace(
-            st_uid=10, st_gid=20, st_mode=stat.S_IFLNK | 0o777
+            st_uid=10,
+            st_gid=20,
+            st_mode=stat.S_IFLNK | 0o777,
+            st_ino=123,
+            st_dev=456,
+            st_nlink=1,
         )
         repaired = types.SimpleNamespace(
-            st_uid=1000, st_gid=1001, st_mode=stat.S_IFLNK | 0o777
+            st_uid=1000,
+            st_gid=1001,
+            st_mode=stat.S_IFLNK | 0o777,
+            st_ino=123,
+            st_dev=456,
+            st_nlink=1,
         )
 
         with (
@@ -488,7 +467,14 @@ class UserManagementSecurityTests(unittest.TestCase):
 
     def test_chown_single_verifies_requested_ownership_was_applied(self):
         path = "/managed/file"
-        original = types.SimpleNamespace(st_uid=10, st_gid=20)
+        original = types.SimpleNamespace(
+            st_uid=10,
+            st_gid=20,
+            st_mode=stat.S_IFREG | 0o600,
+            st_ino=123,
+            st_dev=456,
+            st_nlink=1,
+        )
 
         with (
             patch.object(user_management.os, "stat", side_effect=[original, original]),
