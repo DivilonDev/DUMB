@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import ast
+import asyncio
+import copy
 import json
 import os
 import tempfile
+import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi import HTTPException
 from jsonschema import ValidationError, validate
 
 from utils.arrangement_catalog import OPTIONAL_KEYS, docs_url, service_roles
@@ -32,6 +37,107 @@ from utils.jellyplex_watched_installer import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+
+try:
+    from api.routers import config as config_router
+except ModuleNotFoundError as error:
+    if os.name == "nt" and error.name in {"pwd", "fcntl", "grp"}:
+        config_router = None
+    else:
+        raise
+
+
+class _RouteLogger:
+    def info(self, *_args, **_kwargs):
+        pass
+
+    def warning(self, *_args, **_kwargs):
+        pass
+
+    def error(self, *_args, **_kwargs):
+        pass
+
+    def exception(self, *_args, **_kwargs):
+        pass
+
+
+class _RouteConfigManager:
+    def __init__(self, root, *, enabled=True, write_sync_enabled=True):
+        self.config = json.loads((ROOT / "utils/dumb_config.json").read_text())
+        self.schema = json.loads((ROOT / "utils/dumb_config_schema.json").read_text())
+        self.config["jellyplex_watched"]["enabled"] = enabled
+        self.config["jellyplex_watched"]["write_sync_enabled"] = write_sync_enabled
+        service = self.config["jellyplex_watched"]
+        service["runtime_dir"] = str(Path(root) / "runtime")
+        service["config_dir"] = str(Path(root) / "private")
+        service["config_file"] = str(Path(root) / "private" / "config.yaml")
+        service["log_file"] = str(Path(root) / "process.log")
+        self.saved = []
+
+    def find_key_for_process(self, process_name):
+        if process_name == "JellyPlex-Watched":
+            return "jellyplex_watched", None
+        return None, None
+
+    def save_config(self, *, process_name=None):
+        self.saved.append((process_name, copy.deepcopy(self.config)))
+
+
+class _RouteProcess:
+    _next_pid = 20000
+
+    def __init__(self, returncode=None):
+        type(self)._next_pid += 1
+        self.pid = type(self)._next_pid
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+
+class _RouteProcessHandler:
+    def __init__(self, *, stop_result=True):
+        self.process = _RouteProcess()
+        self.stop_result = stop_result
+        self.stop_calls = 0
+        self.startup_lock = threading.RLock()
+        self.active_startup_attempts = {}
+
+    @staticmethod
+    def _normalize_process_name(name):
+        return str(name).replace(" ", "").lower()
+
+    def _find_process_entry(self, _process_name):
+        return self.process.pid, self.process
+
+    @contextmanager
+    def service_start_guard(self, _process_name):
+        yield
+
+    def stop_process(self, _process_name):
+        self.stop_calls += 1
+        if self.stop_result is True:
+            self.process.returncode = 0
+        return self.stop_result
+
+
+class _RouteUpdater:
+    def __init__(self, manager, process_handler, *, fail=False):
+        self.manager = manager
+        self.process_handler = process_handler
+        self.fail = fail
+        self.calls = []
+        self.dry_run_values = []
+
+    def auto_update(self, process_name, *, enable_update):
+        self.calls.append((process_name, enable_update))
+        service_config = self.manager.config["jellyplex_watched"]
+        environment = build_jellyplex_watched_environment({}, service_config)
+        self.dry_run_values.append(environment["JPW_DRYRUN"])
+        if self.fail:
+            return None, "fixture restart failure"
+        self.process_handler.process = _RouteProcess()
+        return self.process_handler.process, None
 
 
 class JellyPlexWatchedServiceTests(unittest.TestCase):
@@ -166,6 +272,192 @@ class JellyPlexWatchedServiceTests(unittest.TestCase):
         self.assertEqual(safe_override["YAML_FILE"], str(config_path))
         self.assertIn("dryrun: false", config_path.read_text(encoding="utf-8"))
         self.assertEqual(safe_override["JPW_DRYRUN"], "true")
+
+    @unittest.skipIf(
+        config_router is None, "DUMB's process router requires POSIX modules."
+    )
+    def test_live_write_toggle_restarts_through_updater_with_new_dry_run_mode(self):
+        manager = _RouteConfigManager(
+            self.temporary.name, enabled=True, write_sync_enabled=True
+        )
+        handler = _RouteProcessHandler()
+        updater = _RouteUpdater(manager, handler)
+        request = config_router.ConfigUpdateRequest(
+            process_name="JellyPlex-Watched",
+            updates={"write_sync_enabled": False},
+            persist=True,
+        )
+
+        with (
+            patch.object(config_router, "CONFIG_MANAGER", manager),
+            patch.object(config_router, "record_config_change"),
+        ):
+            result = asyncio.run(
+                config_router.update_config(
+                    request,
+                    logger=_RouteLogger(),
+                    process_handler=handler,
+                    updater=updater,
+                )
+            )
+
+        self.assertEqual(handler.stop_calls, 1)
+        self.assertEqual(updater.calls, [("JellyPlex-Watched", False)])
+        self.assertEqual(updater.dry_run_values, ["true"])
+        self.assertFalse(manager.config["jellyplex_watched"]["write_sync_enabled"])
+        self.assertEqual(result["service_status"], "running")
+        self.assertFalse(result["write_sync_enabled"])
+        self.assertTrue(manager.saved)
+
+    @unittest.skipIf(
+        config_router is None, "DUMB's process router requires POSIX modules."
+    )
+    def test_live_write_toggle_requires_persistence_before_mutating(self):
+        manager = _RouteConfigManager(
+            self.temporary.name, enabled=True, write_sync_enabled=True
+        )
+        handler = _RouteProcessHandler()
+        updater = _RouteUpdater(manager, handler)
+        request = config_router.ConfigUpdateRequest(
+            process_name="JellyPlex-Watched",
+            updates={"write_sync_enabled": False},
+            persist=False,
+        )
+
+        with (
+            patch.object(config_router, "CONFIG_MANAGER", manager),
+            patch.object(config_router, "record_config_change"),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            asyncio.run(
+                config_router.update_config(
+                    request,
+                    logger=_RouteLogger(),
+                    process_handler=handler,
+                    updater=updater,
+                )
+            )
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertTrue(manager.config["jellyplex_watched"]["write_sync_enabled"])
+        self.assertFalse(manager.saved)
+        self.assertEqual(handler.stop_calls, 0)
+        self.assertFalse(updater.calls)
+
+    @unittest.skipIf(
+        config_router is None, "DUMB's process router requires POSIX modules."
+    )
+    def test_disabling_service_with_live_write_toggle_stops_without_restarting(self):
+        manager = _RouteConfigManager(
+            self.temporary.name, enabled=True, write_sync_enabled=True
+        )
+        handler = _RouteProcessHandler()
+        old_process = handler.process
+        updater = _RouteUpdater(manager, handler)
+        request = config_router.ConfigUpdateRequest(
+            process_name="JellyPlex-Watched",
+            updates={"enabled": False, "write_sync_enabled": False},
+            persist=True,
+        )
+
+        with (
+            patch.object(config_router, "CONFIG_MANAGER", manager),
+            patch.object(config_router, "record_config_change"),
+        ):
+            result = asyncio.run(
+                config_router.update_config(
+                    request,
+                    logger=_RouteLogger(),
+                    process_handler=handler,
+                    updater=updater,
+                )
+            )
+
+        self.assertEqual(handler.stop_calls, 1)
+        self.assertIsNotNone(old_process.poll())
+        self.assertFalse(updater.calls)
+        self.assertFalse(manager.config["jellyplex_watched"]["enabled"])
+        self.assertFalse(manager.config["jellyplex_watched"]["write_sync_enabled"])
+        self.assertEqual(result["service_status"], "stopped")
+
+    @unittest.skipIf(
+        config_router is None, "DUMB's process router requires POSIX modules."
+    )
+    def test_write_enable_restart_failure_rolls_config_back_and_leaves_process_stopped(
+        self,
+    ):
+        manager = _RouteConfigManager(
+            self.temporary.name, enabled=True, write_sync_enabled=False
+        )
+        handler = _RouteProcessHandler()
+        old_process = handler.process
+        updater = _RouteUpdater(manager, handler, fail=True)
+        request = config_router.ConfigUpdateRequest(
+            process_name="JellyPlex-Watched",
+            updates={"write_sync_enabled": True},
+            persist=True,
+        )
+
+        with (
+            patch.object(config_router, "CONFIG_MANAGER", manager),
+            patch.object(config_router, "record_config_change"),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            asyncio.run(
+                config_router.update_config(
+                    request,
+                    logger=_RouteLogger(),
+                    process_handler=handler,
+                    updater=updater,
+                )
+            )
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertFalse(manager.config["jellyplex_watched"]["write_sync_enabled"])
+        self.assertIsNotNone(old_process.poll())
+        self.assertEqual(updater.dry_run_values, ["false"])
+        self.assertEqual(
+            manager.saved[-1][1]["jellyplex_watched"]["write_sync_enabled"], False
+        )
+
+    @unittest.skipIf(
+        config_router is None, "DUMB's process router requires POSIX modules."
+    )
+    def test_refused_stop_rolls_config_back_without_starting_replacement(self):
+        manager = _RouteConfigManager(
+            self.temporary.name, enabled=True, write_sync_enabled=True
+        )
+        handler = _RouteProcessHandler(stop_result=(False, "fixture stop refusal"))
+        old_process = handler.process
+        updater = _RouteUpdater(manager, handler)
+        request = config_router.ConfigUpdateRequest(
+            process_name="JellyPlex-Watched",
+            updates={"write_sync_enabled": False},
+            persist=True,
+        )
+
+        with (
+            patch.object(config_router, "CONFIG_MANAGER", manager),
+            patch.object(config_router, "record_config_change"),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            asyncio.run(
+                config_router.update_config(
+                    request,
+                    logger=_RouteLogger(),
+                    process_handler=handler,
+                    updater=updater,
+                )
+            )
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertTrue(manager.config["jellyplex_watched"]["write_sync_enabled"])
+        self.assertTrue(handler.process is old_process)
+        self.assertIsNone(old_process.poll())
+        self.assertFalse(updater.calls)
+        self.assertEqual(
+            manager.saved[-1][1]["jellyplex_watched"]["write_sync_enabled"], True
+        )
 
     def test_installer_verifies_source_pin_and_locked_hashed_runtime(self):
         lock_bytes = b"test lock content"

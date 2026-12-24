@@ -37,6 +37,14 @@ service API. Protect DUMB's `/config` backups accordingly.
 The first install has no server credentials and therefore cannot sync anything.
 Startup is blocked until at least two server entries are present. Editing YAML
 requires restarting the service because upstream loads settings at startup.
+Changing **Write sync** through DUMB requires a persistent save. If the worker is
+running, DUMB confirms it stopped before starting it again through the normal
+updater path, so the new `JPW_DRYRUN` value reaches the replacement process. If
+the same save disables the service, DUMB stops the worker and leaves it stopped
+instead of letting the updater start it again. A failed transition to write mode
+restores the previous setting and leaves the worker stopped; a failed restart in
+dry-run mode keeps writes disabled and reports that the worker needs a manual
+start.
 
 ## Logs and troubleshooting
 

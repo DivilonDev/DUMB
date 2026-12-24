@@ -1,6 +1,7 @@
+from contextlib import nullcontext
 from functools import wraps
 from starlette.concurrency import run_in_threadpool
-from utils.lifecycle_guard import require_stopped, StopRefused
+from utils.lifecycle_guard import require_stopped, StopRefused, reserve_action
 from fastapi import APIRouter, HTTPException, Depends, Query, Request, Response
 from typing import Union, Optional, Dict, Any, List
 from pydantic import BaseModel
@@ -8,6 +9,7 @@ import copy
 from utils.dependencies import (
     get_logger,
     get_process_handler,
+    get_updater,
     resolve_path,
     get_optional_current_user,
 )
@@ -80,6 +82,12 @@ config_router = APIRouter()
 
 class ServiceUiToggleRequest(BaseModel):
     enabled: bool = True
+
+
+class _JellyPlexTransitionHTTPException(HTTPException):
+    def __init__(self, status_code, detail, *, rollback_config=True):
+        super().__init__(status_code=status_code, detail=detail)
+        self.rollback_config = rollback_config
 
 
 def validate_file_path(file_path):
@@ -168,6 +176,241 @@ def _deep_merge_dict(target: Dict[str, Any], updates: Dict[str, Any]) -> Dict[st
         else:
             target[key] = value
     return target
+
+
+def _jellyplex_startup_in_progress(process_handler, process_name):
+    startup_lock = getattr(process_handler, "startup_lock", None)
+    active_attempts = getattr(process_handler, "active_startup_attempts", {})
+    if startup_lock is None or not isinstance(active_attempts, dict):
+        return False
+    normalize = getattr(process_handler, "_normalize_process_name", None)
+    normalized_name = (
+        normalize(process_name)
+        if callable(normalize)
+        else str(process_name or "").replace(" ", "").lower()
+    )
+    with startup_lock:
+        return bool(active_attempts.get(normalized_name, 0))
+
+
+def _jellyplex_process_is_running(process_handler, process_name):
+    finder = getattr(process_handler, "_find_process_entry", None)
+    if not callable(finder):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "DUMB cannot verify JellyPlex-Watched's process state. "
+                "Retry after checking the service status."
+            ),
+        )
+    pid, process = finder(process_name)
+    if not pid:
+        return False, None
+    if process is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "DUMB cannot safely change the live JellyPlex-Watched mode because "
+                "the registered process cannot be verified. Stop the service and retry."
+            ),
+        )
+    try:
+        if process.poll() is None:
+            return True, process
+        group_alive = getattr(process_handler, "_process_group_alive", None)
+        return bool(callable(group_alive) and group_alive(pid)), process
+    except Exception:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "DUMB cannot safely verify JellyPlex-Watched's live process. "
+                "Check its status and retry."
+            ),
+        ) from None
+
+
+def _stop_and_verify_jellyplex_process(process_handler, process_name, candidates=()):
+    try:
+        process_handler.stop_process(process_name)
+    except Exception:
+        pass
+
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        try:
+            if candidate.poll() is None:
+                return False
+            group_alive = getattr(process_handler, "_process_group_alive", None)
+            if callable(group_alive) and group_alive(candidate.pid):
+                return False
+        except Exception:
+            return False
+
+    finder = getattr(process_handler, "_find_process_entry", None)
+    if not callable(finder):
+        return False
+    try:
+        pid, process = finder(process_name)
+        if not pid:
+            return True
+        if process is None or process.poll() is None:
+            return False
+        group_alive = getattr(process_handler, "_process_group_alive", None)
+        return not (callable(group_alive) and group_alive(pid))
+    except Exception:
+        return False
+
+
+def _transition_jellyplex_write_sync(
+    process_name, service_config, process_handler, updater, logger
+):
+    if _jellyplex_startup_in_progress(process_handler, process_name):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "JellyPlex-Watched is still starting. Wait for startup to finish, "
+                "then retry the write-sync change."
+            ),
+        )
+
+    running, old_process = _jellyplex_process_is_running(process_handler, process_name)
+    if not running:
+        return "not_running", None
+
+    guard = getattr(type(process_handler), "service_start_guard", None)
+    try:
+        lifecycle_guard = (
+            guard(process_handler, process_name) if callable(guard) else nullcontext()
+        )
+        with lifecycle_guard:
+            if _jellyplex_startup_in_progress(process_handler, process_name):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "JellyPlex-Watched is starting concurrently. Wait for it to "
+                        "settle, then retry the write-sync change."
+                    ),
+                )
+            require_stopped(process_handler.stop_process(process_name))
+            if old_process.poll() is None:
+                raise StopRefused(
+                    "JellyPlex-Watched remained active after DUMB reported it stopped."
+                )
+
+            if service_config.get("enabled") is not True:
+                logger.info(
+                    "JellyPlex-Watched stopped after write-sync changed while disabled; it will not be restarted."
+                )
+                return "stopped", (
+                    "JellyPlex-Watched is disabled and remains stopped. "
+                    "The new write-sync mode will apply when the service is enabled and started."
+                )
+
+            try:
+                update_result = updater.auto_update(process_name, enable_update=False)
+            except Exception:
+                stopped = _stop_and_verify_jellyplex_process(
+                    process_handler, process_name
+                )
+                if not stopped:
+                    raise _JellyPlexTransitionHTTPException(
+                        503,
+                        "JellyPlex-Watched restart failed and DUMB could not verify that its replacement stopped. The requested setting was kept to match a possible live worker; inspect its status before retrying.",
+                        rollback_config=False,
+                    ) from None
+                raise RuntimeError(
+                    "JellyPlex-Watched updater failed after the previous worker stopped."
+                ) from None
+            if isinstance(update_result, tuple) and len(update_result) == 2:
+                updated_process, update_error = update_result
+            else:
+                updated_process, update_error = update_result, None
+            if not updated_process:
+                stopped = _stop_and_verify_jellyplex_process(
+                    process_handler, process_name
+                )
+                if not stopped:
+                    raise _JellyPlexTransitionHTTPException(
+                        503,
+                        "JellyPlex-Watched restart failed and DUMB could not verify that its replacement stopped. The requested setting was kept to match a possible live worker; inspect its status before retrying.",
+                        rollback_config=False,
+                    )
+                if service_config.get("write_sync_enabled") is False:
+                    logger.warning(
+                        "JellyPlex-Watched remains stopped after applying dry-run mode because restart failed."
+                    )
+                    return "stopped", (
+                        "Write sync is disabled and the old worker was stopped, but "
+                        "JellyPlex-Watched could not restart in dry-run mode. Check "
+                        "the service log, then start it again."
+                    )
+                raise RuntimeError(
+                    "JellyPlex-Watched could not restart with the requested write-sync mode. "
+                    "Check the service log."
+                )
+
+            try:
+                running = updated_process.poll() is None
+                if not running:
+                    group_alive = getattr(process_handler, "_process_group_alive", None)
+                    running = bool(
+                        callable(group_alive) and group_alive(updated_process.pid)
+                    )
+            except Exception:
+                stopped = _stop_and_verify_jellyplex_process(
+                    process_handler, process_name, (updated_process,)
+                )
+                if not stopped:
+                    raise _JellyPlexTransitionHTTPException(
+                        503,
+                        "DUMB could not verify or stop the replacement JellyPlex-Watched process. The requested setting was kept so it remains compatible with a possible live worker; inspect its status before retrying.",
+                        rollback_config=False,
+                    ) from None
+                raise RuntimeError(
+                    "DUMB could not verify the replacement JellyPlex-Watched process."
+                ) from None
+            if not running:
+                stopped = _stop_and_verify_jellyplex_process(
+                    process_handler, process_name, (updated_process,)
+                )
+                if not stopped:
+                    raise _JellyPlexTransitionHTTPException(
+                        503,
+                        "JellyPlex-Watched did not remain running and DUMB could not verify its final state. The requested setting was kept; inspect the process before retrying.",
+                        rollback_config=False,
+                    )
+                if service_config.get("write_sync_enabled") is False:
+                    return "stopped", (
+                        "Write sync is disabled and the old worker was stopped, but "
+                        "the replacement process did not remain running. Check the "
+                        "service log, then start it again."
+                    )
+                raise RuntimeError(
+                    "JellyPlex-Watched did not remain running with the requested write-sync mode."
+                )
+            return "running", None
+    except _JellyPlexTransitionHTTPException:
+        raise
+    except HTTPException:
+        raise
+    except StopRefused as error:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "DUMB could not confirm that JellyPlex-Watched stopped, so the "
+                f"write-sync change was rejected. {error}"
+            ),
+        ) from None
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "JellyPlex-Watched could not restart with the requested write-sync "
+                "mode. Its previous configuration was restored and the process is "
+                "stopped. Check the service log before retrying."
+            ),
+        ) from None
 
 
 def _normalize_legacy_global_config(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -1028,6 +1271,8 @@ def update_config(
     request: ConfigUpdateRequest,
     logger=Depends(get_logger),
     current_user: str = Depends(get_optional_current_user),
+    process_handler=Depends(get_process_handler),
+    updater=Depends(get_updater),
 ):
     if request.process_name:
         process_name = request.process_name
@@ -1099,6 +1344,12 @@ def update_config(
             "symlink_backup_roots",
         }
         config_key, _ = CONFIG_MANAGER.find_key_for_process(process_name)
+        jellyplex_toggle_changed = (
+            config_key == "jellyplex_watched"
+            and "write_sync_enabled" in updates
+            and updates["write_sync_enabled"]
+            != before_service_config.get("write_sync_enabled", False)
+        )
         if config_key == "whisparr":
             normalized = _validate_whisparr_update(
                 merged, service_config, instance_name=path_parts[-1]
@@ -1113,6 +1364,15 @@ def update_config(
             }
             merged = normalized
             validate(instance=merged, schema=instance_schema)
+        if jellyplex_toggle_changed and not persist:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Changing JellyPlex-Watched write-sync mode requires a persistent "
+                    "configuration update. Retry with persist=true so a DUMB restart "
+                    "cannot restore a different runtime mode."
+                ),
+            )
         guarded_service = config_key in {"infinidysk", "postgres"}
         with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
             namespace_blocked = infinidysk_namespace_migration_active()
@@ -1160,30 +1420,87 @@ def update_config(
                         status_code=400, detail=f"Invalid configuration key: {key}"
                     )
 
-            service_config.update(updates)
-            if persist:
-                logger.info(f"Persisting updated config for service '{process_name}'")
-                try:
-                    CONFIG_MANAGER.save_config(process_name=process_name)
-                except Exception:
-                    service_config.clear()
-                    service_config.update(before_service_config)
-                    raise
-                if config_key == "infinidysk":
+            action_context = (
+                reserve_action(process_name, HTTPException)
+                if jellyplex_toggle_changed
+                else nullcontext()
+            )
+            with action_context:
+                if jellyplex_toggle_changed and _jellyplex_startup_in_progress(
+                    process_handler, process_name
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "JellyPlex-Watched is still starting. Wait for startup to "
+                            "finish, then retry the write-sync change."
+                        ),
+                    )
+                service_config.update(updates)
+                if persist:
+                    logger.info(
+                        f"Persisting updated config for service '{process_name}'"
+                    )
                     try:
-                        from utils.nzbdav_settings import patch_nzbdav_config
+                        CONFIG_MANAGER.save_config(process_name=process_name)
+                    except Exception:
+                        service_config.clear()
+                        service_config.update(before_service_config)
+                        raise
+                    if config_key == "infinidysk":
+                        try:
+                            from utils.nzbdav_settings import patch_nzbdav_config
 
-                        patched, err = patch_nzbdav_config()
-                        if not patched and err:
+                            patched, err = patch_nzbdav_config()
+                            if not patched and err:
+                                logger.warning(
+                                    "InfiniDysk auto-sync after config update failed: %s",
+                                    err,
+                                )
+                        except Exception as exc:
                             logger.warning(
-                                "InfiniDysk auto-sync after config update failed: %s",
-                                err,
+                                "InfiniDysk auto-sync after config update skipped: %s",
+                                exc,
                             )
-                    except Exception as exc:
-                        logger.warning(
-                            "InfiniDysk auto-sync after config update skipped: %s",
-                            exc,
+
+                if jellyplex_toggle_changed:
+                    try:
+                        runtime_status, runtime_message = (
+                            _transition_jellyplex_write_sync(
+                                process_name,
+                                service_config,
+                                process_handler,
+                                updater,
+                                logger,
+                            )
                         )
+                    except HTTPException as error:
+                        if getattr(error, "rollback_config", True):
+                            service_config.clear()
+                            service_config.update(before_service_config)
+                        if persist and getattr(error, "rollback_config", True):
+                            try:
+                                CONFIG_MANAGER.save_config(process_name=process_name)
+                            except Exception:
+                                logger.exception(
+                                    "Failed to persist JellyPlex-Watched config rollback after a rejected write-sync transition."
+                                )
+                                raise HTTPException(
+                                    status_code=500,
+                                    detail=(
+                                        "The live write-sync transition failed and "
+                                        "DUMB could not persist its configuration rollback. "
+                                        "Check the saved configuration and service state "
+                                        "before retrying."
+                                    ),
+                                ) from None
+                        raise error
+                    if runtime_status == "running":
+                        logger.info(
+                            "JellyPlex-Watched restarted with the requested write-sync mode."
+                        )
+                    elif runtime_status == "stopped":
+                        logger.warning("%s", runtime_message)
 
         if persist:
             record_config_change(
@@ -1214,6 +1531,17 @@ def update_config(
             "process_name": process_name,
             "persisted": persist,
         }
+        if jellyplex_toggle_changed:
+            result.update(
+                {
+                    "write_sync_enabled": service_config.get(
+                        "write_sync_enabled", False
+                    ),
+                    "service_status": runtime_status,
+                }
+            )
+            if runtime_message:
+                result["message"] = runtime_message
         if config_key == "whisparr":
             result["config"] = copy.deepcopy(service_config)
         return result
