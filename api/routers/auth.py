@@ -274,7 +274,7 @@ def login(request: LoginRequest, logger=Depends(get_logger)):
         )
 
     logger.info(f"User {request.username} logged in successfully")
-    return create_token_pair(request.username)
+    return create_token_pair(request.username, token_version=user.token_version)
 
 
 @auth_router.post("/password")
@@ -283,7 +283,11 @@ def change_password(
     current_user: str = Depends(get_optional_current_user),
     logger=Depends(get_logger),
 ):
-    """Change the authenticated user's local password after reauthentication."""
+    """Change a local password after reauthentication.
+
+    Hybrid identities must still provide the current local password; OIDC alone
+    does not authorize changing a DUMB local password.
+    """
     if not AUTH_CONFIG.is_auth_enabled():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -298,6 +302,19 @@ def change_password(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Local password changes are disabled",
+        )
+    user = AUTH_CONFIG.get_user(current_user)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account is unavailable",
+        )
+    if not user.hashed_password.startswith("$argon2id$"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This legacy bcrypt account requires a local administrator password reset"
+            ),
         )
     if not AUTH_CONFIG.authenticate_user(current_user, request.current_password):
         raise HTTPException(
@@ -353,7 +370,10 @@ def refresh_token(request: RefreshRequest, logger=Depends(get_logger)):
 
     logger.info(f"Token refreshed for user: {payload.sub}")
     return create_token_pair(
-        payload.sub, provider=payload.provider, groups=payload.groups
+        payload.sub,
+        provider=payload.provider,
+        groups=payload.groups,
+        token_version=payload.token_version,
     )
 
 
@@ -640,7 +660,11 @@ def initial_setup(request: InitialSetupRequest, logger=Depends(get_logger)):
     logger.info(f"Initial setup completed. First user created: {request.username}")
 
     # Return tokens for immediate login
-    return create_token_pair(request.username)
+    user = AUTH_CONFIG.get_user(request.username)
+    return create_token_pair(
+        request.username,
+        token_version=user.token_version if user else 0,
+    )
 
 
 @auth_router.get("/users", response_model=UsersListResponse)

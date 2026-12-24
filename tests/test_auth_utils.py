@@ -28,6 +28,7 @@ class AuthUtilityTests(unittest.TestCase):
         self.assertIsNotNone(payload)
         self.assertEqual(payload.sub, "alice")
         self.assertEqual(payload.type, "access")
+        self.assertEqual(payload.token_version, 0)
         self.assertGreater(payload.exp, datetime.now(timezone.utc))
 
     def test_create_and_decode_refresh_token(self):
@@ -38,6 +39,7 @@ class AuthUtilityTests(unittest.TestCase):
         self.assertIsNotNone(payload)
         self.assertEqual(payload.sub, "alice")
         self.assertEqual(payload.type, "refresh")
+        self.assertEqual(payload.token_version, 0)
 
     def test_decode_token_rejects_expired_token(self):
         token = auth.create_access_token("alice", expires_delta=timedelta(seconds=-1))
@@ -115,6 +117,18 @@ class AuthUtilityTests(unittest.TestCase):
         hashed = stronger_hasher.hash("safe test password")
 
         self.assertTrue(auth.verify_password("safe test password", hashed))
+
+    def test_argon2id_verification_caps_concurrent_memory_hard_work(self):
+        hashed = auth.get_password_hash("safe test password")
+        slots = auth._argon2id_verification_slots
+        acquired = [slots.acquire(blocking=False) for _ in range(2)]
+        try:
+            self.assertEqual(acquired, [True, True])
+            self.assertFalse(auth.verify_password("safe test password", hashed))
+        finally:
+            for slot_acquired in acquired:
+                if slot_acquired:
+                    slots.release()
 
     def test_application_bcrypt_hash_helper_enforces_bcrypt_limit(self):
         import bcrypt

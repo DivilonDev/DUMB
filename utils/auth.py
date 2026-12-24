@@ -1,4 +1,5 @@
 import os
+from threading import BoundedSemaphore
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 import jwt
@@ -28,7 +29,9 @@ ARGON2ID_HASH_LENGTH = 32
 ARGON2ID_SALT_LENGTH = 16
 ARGON2ID_MAX_TIME_COST = 3
 ARGON2ID_MAX_MEMORY_COST_KIB = 32_768
+ARGON2ID_MAX_CONCURRENT_VERIFICATIONS = 2
 MAX_PASSWORD_BYTES = 4096
+_argon2id_verification_slots = BoundedSemaphore(ARGON2ID_MAX_CONCURRENT_VERIFICATIONS)
 
 password_hasher = PasswordHasher(
     time_cost=ARGON2ID_TIME_COST,
@@ -80,6 +83,7 @@ class TokenPayload(BaseModel):
     type: str  # "access" or "refresh"
     provider: str = "local"
     groups: List[str] = Field(default_factory=list)
+    token_version: int = 0
 
 
 class TokenResponse(BaseModel):
@@ -88,6 +92,15 @@ class TokenResponse(BaseModel):
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
+
+
+def _local_token_version(username: str, provider: str) -> int:
+    if provider != "local":
+        return 0
+    manager = _get_auth_config()
+    get_user = getattr(manager, "get_user", None)
+    user = get_user(username) if callable(get_user) else None
+    return int(getattr(user, "token_version", 0) or 0)
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -125,10 +138,14 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
             or parameters.salt_len != ARGON2ID_SALT_LENGTH
         ):
             return False
+        if not _argon2id_verification_slots.acquire(blocking=False):
+            return False
         try:
             return password_hasher.verify(hashed_password, plain_password)
         except (InvalidHashError, VerificationError, TypeError, ValueError):
             return False
+        finally:
+            _argon2id_verification_slots.release()
 
     if hashed_password.startswith(("$2a$", "$2b$", "$2y$")):
         import bcrypt as _bcrypt
@@ -186,6 +203,7 @@ def create_access_token(
     expires_delta: Optional[timedelta] = None,
     provider: str = "local",
     groups: Optional[List[str]] = None,
+    token_version: Optional[int] = None,
 ) -> str:
     """
     Create a JWT access token.
@@ -210,6 +228,11 @@ def create_access_token(
         "type": "access",
         "provider": provider,
         "groups": groups or [],
+        "token_version": (
+            _local_token_version(username, provider)
+            if token_version is None
+            else token_version
+        ),
     }
     encoded_jwt = jwt.encode(to_encode, get_jwt_secret(), algorithm=JWT_ALGORITHM)
     return encoded_jwt
@@ -220,6 +243,7 @@ def create_refresh_token(
     expires_delta: Optional[timedelta] = None,
     provider: str = "local",
     groups: Optional[List[str]] = None,
+    token_version: Optional[int] = None,
 ) -> str:
     """
     Create a JWT refresh token.
@@ -243,6 +267,11 @@ def create_refresh_token(
         "type": "refresh",
         "provider": provider,
         "groups": groups or [],
+        "token_version": (
+            _local_token_version(username, provider)
+            if token_version is None
+            else token_version
+        ),
     }
     encoded_jwt = jwt.encode(to_encode, get_jwt_secret(), algorithm=JWT_ALGORITHM)
     return encoded_jwt
@@ -262,8 +291,14 @@ def decode_token(token: str) -> Optional[TokenPayload]:
         payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
         username: str = payload.get("sub")
         token_type: str = payload.get("type")
+        token_version = payload.get("token_version", 0)
 
-        if username is None or token_type is None:
+        if (
+            username is None
+            or token_type is None
+            or not isinstance(token_version, int)
+            or token_version < 0
+        ):
             return None
 
         return TokenPayload(
@@ -276,6 +311,7 @@ def decode_token(token: str) -> Optional[TokenPayload]:
                 for group in (payload.get("groups") or [])
                 if isinstance(group, str)
             ],
+            token_version=token_version,
         )
     except jwt.ExpiredSignatureError:
         return None
@@ -284,7 +320,10 @@ def decode_token(token: str) -> Optional[TokenPayload]:
 
 
 def create_token_pair(
-    username: str, provider: str = "local", groups: Optional[List[str]] = None
+    username: str,
+    provider: str = "local",
+    groups: Optional[List[str]] = None,
+    token_version: Optional[int] = None,
 ) -> TokenResponse:
     """
     Create both access and refresh tokens for a user.
@@ -295,9 +334,17 @@ def create_token_pair(
     Returns:
         TokenResponse containing both access and refresh tokens
     """
-    access_token = create_access_token(username, provider=provider, groups=groups or [])
+    access_token = create_access_token(
+        username,
+        provider=provider,
+        groups=groups or [],
+        token_version=token_version,
+    )
     refresh_token = create_refresh_token(
-        username, provider=provider, groups=groups or []
+        username,
+        provider=provider,
+        groups=groups or [],
+        token_version=token_version,
     )
 
     return TokenResponse(access_token=access_token, refresh_token=refresh_token)

@@ -37,9 +37,21 @@ hashes in `users.json` remain valid and continue to use bcrypt's historical
 an old bcrypt hash cannot distinguish the original password from a different
 password with the same first 72 UTF-8 bytes. An authenticated user can replace
 their password through `POST /api/auth/password`, which asks for the current
-password again and stores the new password as Argon2id. Password hashes created
-for managed Authelia users remain bcrypt because Authelia's user database
-expects that format.
+password again and stores the new password as Argon2id. The operation revokes
+existing local access and refresh tokens. Legacy bcrypt accounts cannot use the
+self-service endpoint because its 72-byte equivalence makes that reauthentication
+ambiguous. A host operator can reset a local account safely from the container
+shell with:
+
+```sh
+docker compose exec -it DUMB python /scripts/reset_user_password.py USERNAME
+```
+
+The script prompts for the new password without putting it in process arguments
+and revokes existing local tokens. In hybrid mode, an authenticated OIDC session
+must also provide the current local password to use the self-service endpoint.
+Password hashes created for managed Authelia users remain bcrypt because
+Authelia's user database expects that format.
 
 ## External Arr connection storage
 
