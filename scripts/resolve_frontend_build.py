@@ -15,11 +15,11 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import quote
 
-DEFAULT_REPOSITORY = "divicioso/dmbdb"
+DEFAULT_REPOSITORY = "DivilonDev/dmbdb"
 # Kept as a compatibility alias for callers that inspect the default API root.
 API_ROOT = f"https://api.github.com/repos/{DEFAULT_REPOSITORY}/"
 REPOSITORY_PART_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
-PINNED_FRONTEND_REPOSITORY = "divicioso/dmbdb"
+PINNED_FRONTEND_REPOSITORY = "DivilonDev/dmbdb"
 PINNED_FRONTEND_SHA = "b7dbb1683db5e00332706a30a7f0453ddfafdcb9"
 SOURCE_CHOICES = {
     "Latest release": "release",

@@ -54,5 +54,5 @@ jobs:
           sync_branch="sync/upstream-dev-$GITHUB_RUN_ID"
           git checkout -b "$sync_branch"
           git push origin "$sync_branch"
-          gh pr create --repo divicioso/DUMB --base dev --head "$sync_branch" --title "Sync upstream dev ($GITHUB_RUN_ID)" --body "Automated hourly merge of I-am-PUID-0/DUMB dev into the DUMB fork."
-          gh pr merge "$sync_branch" --repo divicioso/DUMB --merge --delete-branch
+          gh pr create --repo DivilonDev/DUMB --base dev --head "$sync_branch" --title "Sync upstream dev ($GITHUB_RUN_ID)" --body "Automated hourly merge of I-am-PUID-0/DUMB dev into the DUMB fork."
+          gh pr merge "$sync_branch" --repo DivilonDev/DUMB --merge --delete-branch

@@ -19,7 +19,7 @@ on:
         required: false
         default: ''
       frontend_repository:
-        description: Frontend repository in owner/repository form (defaults to DUMB_FRONTEND_REPOSITORY or divicioso/dmbdb)
+        description: Frontend repository in owner/repository form (defaults to DUMB_FRONTEND_REPOSITORY or DivilonDev/dmbdb)
         type: string
         required: false
         default: ''
@@ -68,7 +68,7 @@ jobs:
         env:
           FRONTEND_SOURCE_INPUT: ${{ inputs.frontend_source || 'Exact commit' }}
           FRONTEND_COMMIT_INPUT: ${{ inputs.frontend_commit || '' }}
-          DUMB_FRONTEND_REPOSITORY: ${{ inputs.frontend_repository || vars.DUMB_FRONTEND_REPOSITORY || 'divicioso/dmbdb' }}
+          DUMB_FRONTEND_REPOSITORY: ${{ inputs.frontend_repository || vars.DUMB_FRONTEND_REPOSITORY || 'DivilonDev/dmbdb' }}
         run: python3 scripts/resolve_frontend_build.py --validate-only
       - name: Set up Node for dev version calculation
         if: github.ref_name == 'dev'
@@ -156,7 +156,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FRONTEND_SOURCE_INPUT: ${{ inputs.frontend_source || 'Exact commit' }}
           FRONTEND_COMMIT_INPUT: ${{ inputs.frontend_commit || '' }}
-          DUMB_FRONTEND_REPOSITORY: ${{ inputs.frontend_repository || vars.DUMB_FRONTEND_REPOSITORY || 'divicioso/dmbdb' }}
+          DUMB_FRONTEND_REPOSITORY: ${{ inputs.frontend_repository || vars.DUMB_FRONTEND_REPOSITORY || 'DivilonDev/dmbdb' }}
         run: python3 scripts/resolve_frontend_build.py
       - name: Resolve reproducible build inputs
         id: resolve_inputs
@@ -597,7 +597,7 @@ jobs:
   announce:
     needs: [release, build-and-push, setup, fetch-latest-tags, build-amd64-digest, build-arm64-digest]
     if: >-
-      (github.repository == 'I-am-PUID-0/DUMB' || github.repository == 'divicioso/DUMB') && github.ref == 'refs/heads/master' &&
+      (github.repository_id == '863771951' || github.repository_id == '1326534847') && github.ref == 'refs/heads/master' &&
       needs.release.outputs.release_exists == 'false' &&
       ((github.event_name == 'workflow_dispatch' && github.actor_id == github.repository_owner_id) ||
        (github.event_name == 'pull_request' && github.event.pull_request.merged &&
@@ -631,6 +631,7 @@ jobs:
           FRONTEND_REF: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_REF }}
           FRONTEND_SHA: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SHA }}
           FRONTEND_PACKAGE_VERSION: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_PACKAGE_VERSION }}
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -640,7 +641,7 @@ jobs:
   announce-dev:
     needs: [build-and-push, setup, fetch-latest-tags, build-amd64-digest, build-arm64-digest]
     if: >-
-      (github.repository == 'I-am-PUID-0/DUMB' || github.repository == 'divicioso/DUMB') && github.ref == 'refs/heads/dev' &&
+      (github.repository_id == '863771951' || github.repository_id == '1326534847') && github.ref == 'refs/heads/dev' &&
       github.event_name == 'workflow_dispatch' &&
       (github.actor_id == github.repository_owner_id || github.actor_id == '41898282')
     runs-on: ubuntu-latest
@@ -672,6 +673,7 @@ jobs:
           FRONTEND_REF: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_REF }}
           FRONTEND_SHA: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SHA }}
           FRONTEND_PACKAGE_VERSION: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_PACKAGE_VERSION }}
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
