@@ -1809,6 +1809,32 @@
     ],
     "env": {}
   },
+  "autobrr": {
+    "enabled": false,
+    "process_name": "Autobrr",
+    "repo_owner": "autobrr",
+    "repo_name": "autobrr",
+    "release_version_enabled": true,
+    "release_version": "v1.94.0",
+    "commit_sha": "",
+    "branch_enabled": false,
+    "branch": "master",
+    "suppress_logging": false,
+    "log_level": "INFO",
+    "port": 7474,
+    "auto_update": false,
+    "auto_update_mode": "install",
+    "auto_update_interval": 24,
+    "auto_update_start_time": "04:00",
+    "runtime_dir": "/opt/autobrr",
+    "config_dir": "/config/autobrr",
+    "log_file": "/log/autobrr.log",
+    "command": [
+      "/opt/autobrr/autobrr",
+      "--config=/config/autobrr"
+    ],
+    "env": {}
+  },
   "navidrome": {
     "enabled": false,
     "process_name": "Navidrome",

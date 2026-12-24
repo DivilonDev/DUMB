@@ -220,6 +220,11 @@ def _redact_notification_secrets(config: Dict[str, Any]) -> Dict[str, Any]:
             str(qbittorrent.get("api_key") or "").strip()
         )
         qbittorrent["api_key"] = ""
+    autobrr = safe.get("autobrr") if isinstance(safe, dict) else None
+    if isinstance(autobrr, dict):
+        # Autobrr owns secrets in its private state directory. Keep any
+        # unexpected AUTOBRR__* values out of DUMB's config API responses.
+        autobrr["env"] = {}
     return safe
 
 
@@ -1009,6 +1014,9 @@ def get_config(
         if not service_cfg:
             logger.error(f"Service not found: {process_name}")
             raise HTTPException(status_code=404, detail="Service not found")
+        config_key, _ = CONFIG_MANAGER.find_key_for_process(process_name)
+        if config_key == "autobrr":
+            return _redact_notification_secrets({"autobrr": service_cfg})["autobrr"]
         return service_cfg
 
     return _redact_notification_secrets(CONFIG_MANAGER.config)

@@ -114,6 +114,12 @@ DUMB is designed to reduce the glue work that usually comes with multi-service m
 | [Pulsarr](https://github.com/jamcalli/Pulsarr)                   | [jamcalli](https://github.com/jamcalli)                              | [Docs](https://jamcalli.github.io/Pulsarr/) • [Issues](https://github.com/jamcalli/Pulsarr/issues)                                               | [Support](https://ko-fi.com/jamcalli)                                                             |
 | [Seerr](https://github.com/seerr-team/seerr)                     | [Seerr Team](https://github.com/seerr-team)                         | [Docs](https://github.com/seerr-team/seerr) • [Issues](https://github.com/seerr-team/seerr/issues)                                              | [Sponsor](https://opencollective.com/seerr)                                                                                                   |
 
+### Tracker and release automation
+
+| Project | Author | Community / Docs / Support | 🍻 Support Dev |
+| --- | --- | --- | --- |
+| [Autobrr](https://github.com/autobrr/autobrr) | [Autobrr contributors](https://github.com/autobrr/autobrr/graphs/contributors) | [DUMB safe setup](docs/autobrr.md) • [Upstream docs](https://autobrr.com/) • [Issues](https://github.com/autobrr/autobrr/issues) | — |
+
 ### Downloads, debrid and streaming
 
 | Project | Author | Community / Docs / Support | 🍻 Support Dev |

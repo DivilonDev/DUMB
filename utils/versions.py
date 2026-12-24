@@ -442,6 +442,7 @@ class Versions:
                 "sabnzbd",
                 "cleanuparr",
                 "unpackerr",
+                "autobrr",
             }:
                 config = CONFIG_MANAGER.get_instance(instance_name, key)
                 if not config:
@@ -780,6 +781,7 @@ class Versions:
                             or key == "navidrome"
                             or key == "kometa"
                             or key == "kavita"
+                            or key == "autobrr"
                         ):
                             version = f.read().strip()
                         if version:
@@ -893,6 +895,13 @@ class Versions:
                     f.write(version)
             elif key == "emby":
                 version_path = version_path or "/emby/version.txt"
+                with open(version_path, "w") as f:
+                    f.write(version)
+            elif key == "autobrr":
+                config = CONFIG_MANAGER.get_instance(None, "autobrr") or {}
+                version_path = version_path or os.path.join(
+                    config.get("runtime_dir") or "/opt/autobrr", "version.txt"
+                )
                 with open(version_path, "w") as f:
                     f.write(version)
             return True, None

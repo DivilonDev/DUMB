@@ -457,6 +457,7 @@ STATIC_URLS_BY_KEY = {
     "neutarr": "https://github.com/I-am-PUID-0/NeutArr",
     "cleanuparr": "https://github.com/Cleanuparr/Cleanuparr",
     "unpackerr": "https://github.com/Unpackerr/unpackerr",
+    "autobrr": "https://github.com/autobrr/autobrr",
 }
 
 SPONSORSHIP_URLS_BY_KEY = {
@@ -551,6 +552,7 @@ DEFAULT_SERVICE_PORTS = {
     "altmount": 8088,
     "traefik_proxy_admin": 3004,
     "authelia": 9091,
+    "autobrr": 7474,
 }
 ## Future support for restricting service port ranges
 SERVICE_PORT_RANGES = {
@@ -922,6 +924,7 @@ OPTIONAL_POST_CORE = [
     "mediastorm",
     "cloudflared",
     "unpackerr",
+    "autobrr",
 ]
 
 OPTIONAL_SERVICES = {
@@ -945,9 +948,18 @@ OPTIONAL_SERVICES = {
     "authelia": "Authelia",
     "cloudflared": "Cloudflared",
     "unpackerr": "Unpackerr",
+    "autobrr": "Autobrr",
 }
 
 OPTIONAL_SERVICES_DESCRIPTIONS = {
+    "autobrr": """\
+Autobrr
+- Optional IRC announce and release automation for supported private trackers.
+- DUMB pins and verifies the official Linux release, manages process lifecycle, and keeps Autobrr's state in a private persistent directory.
+- Configure tracker credentials, download clients, filters and actions manually in Autobrr's own UI. DUMB does not import credentials or enable tracker actions.
+- Built-in Autobrr authentication stays enabled. DUMB binds to loopback; add a trusted route in DUMB Traefik/Traefik Proxy Admin to `http://127.0.0.1:<reserved port>` if you want browser access. DUMB does not create that route automatically; expose Traefik intentionally.
+
+Documentation: https://autobrr.com/""",
     "unpackerr": """\
 Unpackerr
 - Optional archive extraction for explicitly configured Arr apps or watched folders.
@@ -1319,7 +1331,7 @@ def fetch_process(
         return _safe_api_response(
             {
                 "process_name": process_name,
-                "config": config,
+                "config": _public_service_config(config_key, config),
                 "version": versions.display_version(config_key, version),
                 "installed_source": (
                     versions.frontend_installed_source(config)
@@ -1361,6 +1373,7 @@ def fetch_processes(
             process["supports_manual_update"] = bool(
                 updater and updater.supports_manual_update(config_key, config)
             )
+            process["config"] = _public_service_config(config_key, config)
             process["update_status"] = (
                 _display_update_status(
                     config_key, api_state.get_update_status(process_name)
@@ -5002,6 +5015,15 @@ def _safe_api_response(value: Any) -> Any:
         return json.loads(json.dumps(sanitized, default=str))
     except Exception:
         return sanitized
+
+
+def _public_service_config(config_key: str | None, config: dict) -> dict:
+    """Keep Autobrr environment values out of the public process API."""
+    if config_key != "autobrr" or not isinstance(config, dict):
+        return config
+    safe = dict(config)
+    safe["env"] = {}
+    return safe
 
 
 def normalize_instance_name(instance_name: str) -> tuple[str, str]:

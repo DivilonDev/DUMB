@@ -102,6 +102,11 @@ from utils.sabnzbd_settings import (
     sabnzbd_launch_config,
     sabnzbd_paths,
 )
+from utils.autobrr_installer import (
+    AUTOBRR_RELEASE_VERSION,
+    AutobrrInstallError,
+    install_autobrr_runtime,
+)
 from utils.aiostreams_installer import (
     AIOSTREAMS_OCI_REFERENCE,
     AIOStreamsInstallError,
@@ -487,6 +492,7 @@ class Update:
             "sabnzbd",
             "silo",
             "cleanuparr",
+            "autobrr",
         }:
             return True
         if key in {
@@ -1074,6 +1080,17 @@ class Update:
             )
         if key == "sabnzbd":
             return self._manual_check_sabnzbd(
+                process_name,
+                config,
+                block_reason,
+                checked_at,
+                auto_update_enabled,
+                interval_hours,
+                start_time,
+                next_check_at,
+            )
+        if key == "autobrr":
+            return self._manual_check_autobrr(
                 process_name,
                 config,
                 block_reason,
@@ -1883,6 +1900,57 @@ class Update:
             )
         return payload
 
+    def _manual_check_autobrr(
+        self,
+        process_name,
+        config,
+        block_reason,
+        checked_at,
+        auto_update_enabled,
+        interval_hours,
+        start_time,
+        next_check_at,
+    ):
+        target = str(config.get("release_version") or "").strip()
+        if target != AUTOBRR_RELEASE_VERSION:
+            return {
+                "status": "error",
+                "reason": "source_check_failed",
+                "message": "Autobrr must use the reviewed release pin.",
+                "checked_at": checked_at,
+                "auto_update_enabled": False,
+                "auto_update_interval": interval_hours,
+                "auto_update_start_time": start_time,
+                "next_check_at": None,
+            }
+        current, error = Versions().version_check(
+            process_name=process_name,
+            key="autobrr",
+        )
+        installed = current == target
+        return {
+            "status": (
+                "no_update"
+                if installed
+                else ("blocked" if block_reason else "update_available")
+            ),
+            "reason": block_reason,
+            "message": (
+                f"Configured Autobrr {target} is installed"
+                if installed
+                else f"Configured Autobrr {target} is ready to install"
+            ),
+            "current_version": current or ("unknown" if error else None),
+            "available_version": target,
+            "checked_at": checked_at,
+            "auto_update_enabled": False if block_reason else auto_update_enabled,
+            "auto_update_interval": interval_hours,
+            "auto_update_start_time": start_time,
+            "next_check_at": None if block_reason else next_check_at,
+            "configured_target_kind": "release",
+            "configured_target_installed": installed,
+        }
+
     def _update_sabnzbd(
         self,
         process_name,
@@ -1931,6 +1999,63 @@ class Update:
             return False, f"Failed to start {process_name}: {error}"
         version = result.get("display_version", result["version"])
         return True, f"Updated {process_name} to {version}."
+
+    def _update_autobrr(
+        self,
+        process_name,
+        config,
+        key,
+        instance_name,
+        *,
+        force=False,
+    ):
+        target = str(config.get("release_version") or "").strip()
+        if target != AUTOBRR_RELEASE_VERSION:
+            return False, "Autobrr must use the reviewed release pin."
+        current, _error = Versions().version_check(
+            process_name=process_name,
+            instance_name=instance_name,
+            key="autobrr",
+        )
+        if not force and current == target:
+            return False, f"No updates available for {process_name}."
+
+        try:
+            with _get_install_lock("autobrr"):
+                process = self.process_handler.process_names.get(process_name)
+                if process is not None:
+                    if self.stop_process(process_name) is False:
+                        raise AutobrrInstallError(
+                            "Autobrr could not be stopped safely; runtime replacement was refused."
+                        )
+                    if (
+                        process.poll() is None
+                        or self.process_handler._process_group_alive(process.pid)
+                    ):
+                        raise AutobrrInstallError(
+                            "Autobrr did not fully stop; the current runtime was preserved."
+                        )
+                with self.process_handler.setup_tracker_lock:
+                    self.process_handler.setup_tracker.discard(process_name)
+                install_autobrr_runtime(
+                    config,
+                    downloader=self.downloader,
+                    force=True,
+                    owner=(
+                        int(CONFIG_MANAGER.get("puid") or 0),
+                        int(CONFIG_MANAGER.get("pgid") or 0),
+                    ),
+                )
+        except (AutobrrInstallError, OSError, ValueError, RuntimeError) as error:
+            return False, f"Failed Autobrr update: {error}"
+
+        success, error = configure_project(self.process_handler, process_name)
+        if not success:
+            return False, f"Failed to configure updated {process_name}: {error}"
+        process, error = self.start_process(process_name, config, key, instance_name)
+        if not process:
+            return False, f"Failed to start {process_name}: {error}"
+        return True, f"Updated {process_name} to {target}."
 
     def _manual_check_aiostreams(
         self,
@@ -3414,6 +3539,11 @@ class Update:
 
         if key == "sabnzbd":
             return self._update_sabnzbd(
+                process_name, config, key, instance_name, force=True
+            )
+
+        if key == "autobrr":
+            return self._update_autobrr(
                 process_name, config, key, instance_name, force=True
             )
 
@@ -6013,6 +6143,8 @@ class Update:
             return self._update_silo(process_name, config, key, instance_name)
         if key == "sabnzbd":
             return self._update_sabnzbd(process_name, config, key, instance_name)
+        if key == "autobrr":
+            return self._update_autobrr(process_name, config, key, instance_name)
         if key == "audiobookshelf":
             return self._update_audiobookshelf(process_name, config, key, instance_name)
         if key == "chaptarr":

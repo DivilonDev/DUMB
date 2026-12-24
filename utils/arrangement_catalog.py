@@ -94,6 +94,10 @@ ROLES = {
         "Utilities and interfaces",
         ("riven_frontend", "tautulli"),
     ),
+    "tracker-automation": (
+        "Tracker and release automation",
+        ("autobrr",),
+    ),
 }
 
 CORE_KEYS = frozenset(
@@ -141,6 +145,7 @@ OPTIONAL_KEYS = frozenset(
         "traefik_proxy_admin",
         "authelia",
         "cloudflared",
+        "autobrr",
     )
 )
 ARR_KEYS = frozenset(("radarr", "sonarr", "lidarr", "whisparr"))
@@ -153,6 +158,7 @@ SERVICE_NAMES = {
     "aiostreams": "AIOStreams",
     "altmount": "AltMount",
     "audiobookshelf": "Audiobookshelf",
+    "autobrr": "Autobrr",
     "sabnzbd": "SABnzbd",
     "authelia": "Authelia",
     "bazarr": "Bazarr",
@@ -488,6 +494,14 @@ MANUAL_TASKS = {
             True,
         ),
     ),
+    "autobrr": (
+        (
+            "tracker_filters",
+            "Configure Autobrr trackers, filters and actions",
+            "Add tracker credentials and download clients in Autobrr's own UI. Review each filter and action before enabling it. DUMB does not import credentials or create tracker actions.",
+            True,
+        ),
+    ),
     "tautulli": (
         (
             "account",
@@ -608,6 +622,8 @@ def service_roles(key: str) -> list[dict]:
 def docs_url(key: str) -> str:
     if key == "unpackerr":
         return "https://unpackerr.zip/docs/install/configuration/"
+    if key == "autobrr":
+        return "https://autobrr.com/"
     if key in {"navidrome", "kavita", "kometa"}:
         return f"https://dumbarr.com/services/optional/#{key}"
     if key == "plex":
