@@ -48,8 +48,18 @@ docker compose exec -it DUMB python /scripts/reset_user_password.py USERNAME
 ```
 
 The script prompts for the new password without putting it in process arguments
-and revokes existing local tokens. In hybrid mode, an authenticated OIDC session
-must also provide the current local password to use the self-service endpoint.
+and increments the account's token version. Restart DUMB after the reset so its
+in-memory authentication config uses the new hash and rejects existing local
+tokens:
+
+```sh
+docker compose restart DUMB
+```
+
+Password hashing and verification are limited to two concurrent Argon2id
+operations per process; when both slots are busy, authentication returns HTTP
+503 with `Retry-After`. In hybrid mode, an authenticated OIDC session must also
+provide the current local password to use the self-service endpoint.
 Password hashes created for managed Authelia users remain bcrypt because
 Authelia's user database expects that format.
 

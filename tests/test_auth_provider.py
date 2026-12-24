@@ -19,11 +19,13 @@ sys.modules["utils.dependencies"] = _dependencies
 try:
     from api.routers.auth import (
         AUTH_CONFIG,
+        LoginRequest,
         OIDCProviderRequest,
         PasswordChangeRequest,
         _validate_new_password,
         _validate_oidc_provider,
         change_password,
+        login,
     )
 finally:
     if _previous_dependencies is None:
@@ -156,6 +158,26 @@ class AuthProviderConfigTests(unittest.TestCase):
                 )
                 decoded_new_token = auth_utils.decode_token(new_token.access_token)
             self.assertTrue(manager.validate_token_principal(decoded_new_token))
+
+    def test_login_returns_retryable_status_when_password_kdf_is_busy(self):
+        manager = types.SimpleNamespace(
+            is_auth_enabled=lambda: True,
+            local_login_enabled=lambda: True,
+            authenticate_user=lambda username, password: (_ for _ in ()).throw(
+                auth_utils.PasswordKDFCapacityError("busy")
+            ),
+        )
+        logger = types.SimpleNamespace(warning=lambda message: None)
+
+        with patch("api.routers.auth.AUTH_CONFIG", manager):
+            with self.assertRaises(HTTPException) as raised:
+                login(
+                    LoginRequest(username="alice", password="correct-password"),
+                    logger=logger,
+                )
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(raised.exception.headers["Retry-After"], "1")
 
     def test_legacy_bcrypt_account_cannot_self_reset_via_ambiguous_prefix(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from utils.auth import (
     MAX_PASSWORD_BYTES,
+    PasswordKDFCapacityError,
     TokenResponse,
     create_token_pair,
     decode_token,
@@ -146,6 +147,14 @@ def _validate_new_password(password: str) -> None:
         )
 
 
+def _password_kdf_busy_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Password hashing is busy; retry shortly",
+        headers={"Retry-After": "1"},
+    )
+
+
 def _redact_oidc(config: dict[str, Any]) -> dict[str, Any]:
     safe = dict(config or {})
     safe.pop("client_secret", None)
@@ -264,7 +273,10 @@ def login(request: LoginRequest, logger=Depends(get_logger)):
             detail="Local password login is disabled",
         )
 
-    user = AUTH_CONFIG.authenticate_user(request.username, request.password)
+    try:
+        user = AUTH_CONFIG.authenticate_user(request.username, request.password)
+    except PasswordKDFCapacityError as exc:
+        raise _password_kdf_busy_error() from exc
 
     if not user:
         logger.warning(f"Failed login attempt for username: {request.username}")
@@ -316,14 +328,26 @@ def change_password(
                 "This legacy bcrypt account requires a local administrator password reset"
             ),
         )
-    if not AUTH_CONFIG.authenticate_user(current_user, request.current_password):
+    try:
+        current_password_matches = AUTH_CONFIG.authenticate_user(
+            current_user, request.current_password
+        )
+    except PasswordKDFCapacityError as exc:
+        raise _password_kdf_busy_error() from exc
+    if not current_password_matches:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Current password is incorrect",
         )
 
     _validate_new_password(request.new_password)
-    if not AUTH_CONFIG.update_user_password(current_user, request.new_password):
+    try:
+        password_updated = AUTH_CONFIG.update_user_password(
+            current_user, request.new_password
+        )
+    except PasswordKDFCapacityError as exc:
+        raise _password_kdf_busy_error() from exc
+    if not password_updated:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
@@ -645,7 +669,12 @@ def initial_setup(request: InitialSetupRequest, logger=Depends(get_logger)):
     _validate_new_password(request.password)
 
     # Create the first user
-    success = AUTH_CONFIG.add_user(request.username, request.password, disabled=False)
+    try:
+        success = AUTH_CONFIG.add_user(
+            request.username, request.password, disabled=False
+        )
+    except PasswordKDFCapacityError as exc:
+        raise _password_kdf_busy_error() from exc
 
     if not success:
         logger.error(f"Failed to create initial user: {request.username}")
@@ -747,7 +776,12 @@ def create_user(
         )
 
     # Create the user
-    success = AUTH_CONFIG.add_user(request.username, request.password, disabled=False)
+    try:
+        success = AUTH_CONFIG.add_user(
+            request.username, request.password, disabled=False
+        )
+    except PasswordKDFCapacityError as exc:
+        raise _password_kdf_busy_error() from exc
 
     if not success:
         logger.error(f"Failed to create user: {request.username}")

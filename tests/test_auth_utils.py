@@ -120,11 +120,14 @@ class AuthUtilityTests(unittest.TestCase):
 
     def test_argon2id_verification_caps_concurrent_memory_hard_work(self):
         hashed = auth.get_password_hash("safe test password")
-        slots = auth._argon2id_verification_slots
+        slots = auth._argon2id_kdf_slots
         acquired = [slots.acquire(blocking=False) for _ in range(2)]
         try:
             self.assertEqual(acquired, [True, True])
-            self.assertFalse(auth.verify_password("safe test password", hashed))
+            with self.assertRaises(auth.PasswordKDFCapacityError):
+                auth.verify_password("safe test password", hashed)
+            with self.assertRaises(auth.PasswordKDFCapacityError):
+                auth.get_password_hash("another safe password")
         finally:
             for slot_acquired in acquired:
                 if slot_acquired:

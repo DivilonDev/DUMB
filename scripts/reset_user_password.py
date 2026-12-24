@@ -6,9 +6,18 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
+from pathlib import Path
 from typing import Optional
 
-from utils.auth import MAX_PASSWORD_BYTES, password_byte_length
+PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from utils.auth import (
+    MAX_PASSWORD_BYTES,
+    PasswordKDFCapacityError,
+    password_byte_length,
+)
 from utils.auth_config import AuthConfigManager
 
 
@@ -43,12 +52,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         reset_password(args.username, new_password)
+    except PasswordKDFCapacityError:
+        print("Password reset is busy; retry in a moment", file=sys.stderr)
+        return 3
     except (OSError, ValueError) as exc:
         print(f"Password reset failed: {exc}", file=sys.stderr)
         return 1
 
     print(f"Password reset for local account {args.username!r}.")
-    print("Existing local access and refresh tokens have been revoked.")
+    print("Restart DUMB to apply the reset and revoke existing local tokens.")
     return 0
 
 

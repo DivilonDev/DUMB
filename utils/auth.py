@@ -1,6 +1,6 @@
 import os
-from threading import BoundedSemaphore
 from datetime import datetime, timedelta, timezone
+from threading import BoundedSemaphore
 from typing import List, Optional
 import jwt
 from argon2 import PasswordHasher, extract_parameters
@@ -29,9 +29,14 @@ ARGON2ID_HASH_LENGTH = 32
 ARGON2ID_SALT_LENGTH = 16
 ARGON2ID_MAX_TIME_COST = 3
 ARGON2ID_MAX_MEMORY_COST_KIB = 32_768
-ARGON2ID_MAX_CONCURRENT_VERIFICATIONS = 2
+ARGON2ID_MAX_CONCURRENT_OPERATIONS = 2
 MAX_PASSWORD_BYTES = 4096
-_argon2id_verification_slots = BoundedSemaphore(ARGON2ID_MAX_CONCURRENT_VERIFICATIONS)
+_argon2id_kdf_slots = BoundedSemaphore(ARGON2ID_MAX_CONCURRENT_OPERATIONS)
+
+
+class PasswordKDFCapacityError(RuntimeError):
+    """The process is already doing its safe maximum of Argon2id work."""
+
 
 password_hasher = PasswordHasher(
     time_cost=ARGON2ID_TIME_COST,
@@ -138,14 +143,14 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
             or parameters.salt_len != ARGON2ID_SALT_LENGTH
         ):
             return False
-        if not _argon2id_verification_slots.acquire(blocking=False):
-            return False
+        if not _argon2id_kdf_slots.acquire(blocking=False):
+            raise PasswordKDFCapacityError("Password hashing capacity is busy")
         try:
             return password_hasher.verify(hashed_password, plain_password)
         except (InvalidHashError, VerificationError, TypeError, ValueError):
             return False
         finally:
-            _argon2id_verification_slots.release()
+            _argon2id_kdf_slots.release()
 
     if hashed_password.startswith(("$2a$", "$2b$", "$2y$")):
         import bcrypt as _bcrypt
@@ -169,7 +174,12 @@ def get_password_hash(password: str) -> str:
     if len(password_bytes) > MAX_PASSWORD_BYTES:
         raise ValueError("Password cannot exceed 4096 UTF-8 bytes")
 
-    return password_hasher.hash(password)
+    if not _argon2id_kdf_slots.acquire(blocking=False):
+        raise PasswordKDFCapacityError("Password hashing capacity is busy")
+    try:
+        return password_hasher.hash(password)
+    finally:
+        _argon2id_kdf_slots.release()
 
 
 def password_byte_length(password: str) -> int:
