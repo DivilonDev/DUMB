@@ -458,6 +458,7 @@ STATIC_URLS_BY_KEY = {
     "cleanuparr": "https://github.com/Cleanuparr/Cleanuparr",
     "unpackerr": "https://github.com/Unpackerr/unpackerr",
     "autobrr": "https://github.com/autobrr/autobrr",
+    "autopulse": "https://github.com/dan-online/autopulse",
 }
 
 SPONSORSHIP_URLS_BY_KEY = {
@@ -553,6 +554,7 @@ DEFAULT_SERVICE_PORTS = {
     "traefik_proxy_admin": 3004,
     "authelia": 9091,
     "autobrr": 7474,
+    "autopulse": 2875,
 }
 ## Future support for restricting service port ranges
 SERVICE_PORT_RANGES = {
@@ -925,6 +927,7 @@ OPTIONAL_POST_CORE = [
     "cloudflared",
     "unpackerr",
     "autobrr",
+    "autopulse",
 ]
 
 OPTIONAL_SERVICES = {
@@ -949,6 +952,7 @@ OPTIONAL_SERVICES = {
     "cloudflared": "Cloudflared",
     "unpackerr": "Unpackerr",
     "autobrr": "Autobrr",
+    "autopulse": "Autopulse",
     "jellyplex_watched": "JellyPlex-Watched",
 }
 
@@ -961,6 +965,15 @@ Autobrr
 - Built-in Autobrr authentication stays enabled. DUMB binds to loopback; add a trusted route in DUMB Traefik/Traefik Proxy Admin to `http://127.0.0.1:<reserved port>` if you want browser access. DUMB does not create that route automatically; expose Traefik intentionally.
 
 Documentation: https://autobrr.com/""",
+    "autopulse": """\
+Autopulse
+- Optional targeted library refreshes from Sonarr, Radarr, Lidarr, and other supported triggers.
+- DUMB pins and verifies the official v2.2.0 Linux musl binary, keeps SQLite and YAML in `/config/autopulse`, and generates a private Basic Auth password file.
+- DUMB binds Autopulse to loopback and synchronizes its internal port with DUMB's reservation. Add an intentional Traefik route to `http://127.0.0.1:<reserved port>` if you want browser access; do not publish the port directly.
+- Read `/config/autopulse/auth-password` inside the container to configure the same Basic Auth credentials in each Arr webhook. DUMB does not copy or expose the password in its API, `.env`, or process configuration.
+- Review existing Sonarr/Radarr connections before enabling matching webhooks, since configuring both scan paths can cause duplicate refreshes.
+
+Documentation: https://github.com/dan-online/autopulse""",
     "jellyplex_watched": """\
 JellyPlex-Watched
 - Optional watched-history sync between Plex, Jellyfin, and Emby.
@@ -5029,8 +5042,8 @@ def _safe_api_response(value: Any) -> Any:
 
 
 def _public_service_config(config_key: str | None, config: dict) -> dict:
-    """Keep Autobrr environment values out of the public process API."""
-    if config_key != "autobrr" or not isinstance(config, dict):
+    """Keep service environment overrides out of public process responses."""
+    if config_key not in {"autobrr", "autopulse"} or not isinstance(config, dict):
         return config
     safe = dict(config)
     safe["env"] = {}

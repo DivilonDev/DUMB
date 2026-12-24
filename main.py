@@ -1506,6 +1506,7 @@ def main():
             "cloudflared",
             "unpackerr",
             "autobrr",
+            "autopulse",
             "jellyplex_watched",
         ]
         process_handler.set_startup_expected_services(

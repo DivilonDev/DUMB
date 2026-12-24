@@ -443,6 +443,7 @@ class Versions:
                 "cleanuparr",
                 "unpackerr",
                 "autobrr",
+                "autopulse",
                 "jellyplex_watched",
             }:
                 config = CONFIG_MANAGER.get_instance(instance_name, key)
@@ -903,6 +904,13 @@ class Versions:
                 config = CONFIG_MANAGER.get_instance(None, "autobrr") or {}
                 version_path = version_path or os.path.join(
                     config.get("runtime_dir") or "/opt/autobrr", "version.txt"
+                )
+                with open(version_path, "w") as f:
+                    f.write(version)
+            elif key == "autopulse":
+                config = CONFIG_MANAGER.get_instance(None, "autopulse") or {}
+                version_path = version_path or os.path.join(
+                    config.get("runtime_dir") or "/opt/autopulse", "version.txt"
                 )
                 with open(version_path, "w") as f:
                     f.write(version)

@@ -1850,6 +1850,24 @@ def setup_release_version(process_handler, config, process_name, key):
         except (OSError, ValueError, RuntimeError) as error:
             return False, str(error)
 
+    if key == "autopulse":
+        from utils.autopulse_installer import install_autopulse_runtime
+
+        owner = (
+            int(CONFIG_MANAGER.get("puid") or 0),
+            int(CONFIG_MANAGER.get("pgid") or 0),
+        )
+        try:
+            install_autopulse_runtime(
+                config,
+                downloader=downloader,
+                force=True,
+                owner=owner,
+            )
+            return True, None
+        except (OSError, ValueError, RuntimeError) as error:
+            return False, str(error)
+
     if key == "jellyplex_watched":
         from utils.jellyplex_watched_installer import (
             JellyPlexWatchedInstallError,
@@ -3106,6 +3124,28 @@ def _setup_project_inner(
         )
         try:
             install_autobrr_runtime(
+                config,
+                downloader=downloader,
+                force=install_phase,
+                owner=owner,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            return False, str(error)
+
+        if configure_phase:
+            with process_handler.setup_tracker_lock:
+                process_handler.setup_tracker.add(process_name)
+        return True, None
+
+    if key == "autopulse":
+        from utils.autopulse_installer import install_autopulse_runtime
+
+        owner = (
+            int(CONFIG_MANAGER.get("puid") or 0),
+            int(CONFIG_MANAGER.get("pgid") or 0),
+        )
+        try:
+            install_autopulse_runtime(
                 config,
                 downloader=downloader,
                 force=install_phase,

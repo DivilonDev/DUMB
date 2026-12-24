@@ -1686,6 +1686,15 @@ class ProcessHandler:
                     )
                 except ValueError as error:
                     return False, str(error)
+            if key == "autopulse":
+                from utils.autopulse_runtime import build_autopulse_environment
+
+                try:
+                    process_env = build_autopulse_environment(
+                        process_env, config_for_wait or {}
+                    )
+                except ValueError as error:
+                    return False, str(error)
             if key == "jellyplex_watched":
                 from utils.jellyplex_watched_config import (
                     JellyPlexWatchedConfigurationError,
@@ -1821,6 +1830,7 @@ class ProcessHandler:
                 "cloudflared",
                 "unpackerr",
                 "autobrr",
+                "autopulse",
                 "jellyplex_watched",
             }:
                 log_file = config.get("log_file")
@@ -2655,6 +2665,7 @@ class ProcessHandler:
                     "sabnzbd",
                     "unpackerr",
                     "autobrr",
+                    "autopulse",
                     "decypharr",
                     "infinidysk",
                     "altmount",

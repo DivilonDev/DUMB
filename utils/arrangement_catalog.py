@@ -102,6 +102,10 @@ ROLES = {
         "Watched history sync",
         ("jellyplex_watched",),
     ),
+    "media-scan-automation": (
+        "Media scan automation",
+        ("autopulse",),
+    ),
 }
 
 CORE_KEYS = frozenset(
@@ -150,6 +154,7 @@ OPTIONAL_KEYS = frozenset(
         "authelia",
         "cloudflared",
         "autobrr",
+        "autopulse",
         "jellyplex_watched",
     )
 )
@@ -164,6 +169,7 @@ SERVICE_NAMES = {
     "altmount": "AltMount",
     "audiobookshelf": "Audiobookshelf",
     "autobrr": "Autobrr",
+    "autopulse": "Autopulse",
     "jellyplex_watched": "JellyPlex-Watched",
     "sabnzbd": "SABnzbd",
     "authelia": "Authelia",
@@ -508,6 +514,14 @@ MANUAL_TASKS = {
             True,
         ),
     ),
+    "autopulse": (
+        (
+            "configure_scan_targets",
+            "Configure Autopulse scan triggers and media targets",
+            "Edit `/config/autopulse/config.yaml` to add only the Arr triggers and media-server targets you use. DUMB keeps Autopulse on loopback with Basic Auth and stores its generated password in `/config/autopulse/auth-password`; use that file's contents in the matching Arr webhook. Avoid duplicate native scan connections.",
+            True,
+        ),
+    ),
     "jellyplex_watched": (
         (
             "server_config",
@@ -644,6 +658,8 @@ def docs_url(key: str) -> str:
         return "https://unpackerr.zip/docs/install/configuration/"
     if key == "autobrr":
         return "https://autobrr.com/"
+    if key == "autopulse":
+        return "https://github.com/dan-online/autopulse"
     if key == "jellyplex_watched":
         return "https://github.com/luigi311/JellyPlex-Watched"
     if key in {"navidrome", "kavita", "kometa"}:

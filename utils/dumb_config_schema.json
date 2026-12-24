@@ -7044,6 +7044,112 @@
       },
       "additionalProperties": false
     },
+    "autopulse": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "process_name": {
+          "type": "string",
+          "const": "Autopulse"
+        },
+        "repo_owner": {
+          "type": "string",
+          "const": "dan-online"
+        },
+        "repo_name": {
+          "type": "string",
+          "const": "autopulse"
+        },
+        "release_version_enabled": {
+          "type": "boolean",
+          "const": true
+        },
+        "release_version": {
+          "type": "string",
+          "const": "v2.2.0"
+        },
+        "commit_sha": {
+          "type": "string",
+          "const": ""
+        },
+        "branch_enabled": {
+          "type": "boolean",
+          "const": false
+        },
+        "branch": {
+          "type": "string",
+          "const": "main"
+        },
+        "suppress_logging": {
+          "type": "boolean"
+        },
+        "log_level": {
+          "type": "string",
+          "enum": [
+            "DEBUG",
+            "INFO",
+            "WARNING",
+            "ERROR"
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "auto_update": {
+          "type": "boolean",
+          "const": false
+        },
+        "auto_update_mode": {
+          "type": "string",
+          "const": "install"
+        },
+        "auto_update_interval": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168
+        },
+        "auto_update_start_time": {
+          "type": "string",
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+        },
+        "runtime_dir": {
+          "type": "string",
+          "const": "/opt/autopulse"
+        },
+        "config_dir": {
+          "type": "string",
+          "const": "/config/autopulse"
+        },
+        "config_file": {
+          "type": "string",
+          "const": "/config/autopulse/config.yaml"
+        },
+        "log_file": {
+          "type": "string",
+          "const": "/log/autopulse.log"
+        },
+        "command": {
+          "type": "array",
+          "const": [
+            "/opt/autopulse/autopulse",
+            "--config",
+            "/config/autopulse/config.yaml"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "const": {}
+        }
+      },
+      "additionalProperties": false
+    },
     "jellyplex_watched": {
       "type": "object",
       "properties": {
@@ -7416,6 +7522,7 @@
     "kavita",
     "unpackerr",
     "autobrr",
-    "jellyplex_watched"
+    "jellyplex_watched",
+    "autopulse"
   ]
 }

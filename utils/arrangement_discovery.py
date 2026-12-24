@@ -611,6 +611,7 @@ def _public_route(action, config, payload, factory):
         "pulsarr": 3003,
         "maintainerr": 6246,
         "autobrr": 7474,
+        "autopulse": 2875,
         "traefik_proxy_admin": 3004,
         "dumb_frontend": 3000,
     }

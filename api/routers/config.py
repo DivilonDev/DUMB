@@ -468,6 +468,11 @@ def _redact_notification_secrets(config: Dict[str, Any]) -> Dict[str, Any]:
         # Autobrr owns secrets in its private state directory. Keep any
         # unexpected AUTOBRR__* values out of DUMB's config API responses.
         autobrr["env"] = {}
+    autopulse = safe.get("autopulse") if isinstance(safe, dict) else None
+    if isinstance(autopulse, dict):
+        # Autopulse loads its password from a private file; never project
+        # runtime environment overrides through the config API.
+        autopulse["env"] = {}
     return safe
 
 
@@ -1260,6 +1265,8 @@ def get_config(
         config_key, _ = CONFIG_MANAGER.find_key_for_process(process_name)
         if config_key == "autobrr":
             return _redact_notification_secrets({"autobrr": service_cfg})["autobrr"]
+        if config_key == "autopulse":
+            return _redact_notification_secrets({"autopulse": service_cfg})["autopulse"]
         return service_cfg
 
     return _redact_notification_secrets(CONFIG_MANAGER.config)
