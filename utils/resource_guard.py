@@ -10,6 +10,8 @@ import time
 
 import psutil
 
+from utils.notifications import notify_event
+
 DEFAULT_RESOURCE_PROTECTION = {
     "enabled": True,
     "sample_interval_sec": 5,
@@ -411,6 +413,7 @@ class ResourceGuard:
         self._critical_samples = 0
         self._below_since = None
         self._reason = "Resource pressure has not been sampled yet."
+        self._notified_condition_key = None
 
     def _settings(self):
         settings = DEFAULT_RESOURCE_PROTECTION.copy()
@@ -484,14 +487,14 @@ class ResourceGuard:
         recovery_seconds = max(1, int(settings.get("recovery_seconds", 120)))
         critical_samples = min(enter_samples, 2)
         with self._lock:
+            previous_state = self._state
             self._sample = sample
             if level == "unknown":
                 self._state = "unknown"
                 self._high_samples = self._critical_samples = 0
                 self._below_since = None
                 self._reason = reason
-                return self.status()
-            if level == "critical":
+            elif level == "critical":
                 self._critical_samples += 1
                 self._high_samples = max(1, self._high_samples)
                 self._below_since = None
@@ -520,7 +523,66 @@ class ResourceGuard:
                 elif self._state == "unknown":
                     self._state = "normal"
             self._reason = reason
-            return self.status()
+            status = self.status()
+        self._notify_transition(previous_state, status)
+        return status
+
+    def _notify_transition(self, previous_state, status):
+        current_state = status["state"]
+        source = status["source"]
+        cgroup_sample = source in {"cgroup-v1", "cgroup-v2"}
+
+        if (
+            current_state in {"elevated", "critical"}
+            and current_state != previous_state
+            and cgroup_sample
+            and status["enabled"]
+        ):
+            condition_key = f"resource_guard:{current_state}"
+            actions = [
+                name.replace("_", " ")
+                for name, active in status["eligible_actions"].items()
+                if active
+            ]
+            action_summary = (
+                "DUMB is applying these safeguards to new work: "
+                f"{', '.join(actions)}."
+                if actions
+                else "No automatic work deferrals are enabled."
+            )
+            queued = notify_event(
+                "resource.guard.pressure",
+                "critical" if current_state == "critical" else "warning",
+                f"DUMB resource pressure is {current_state}",
+                f"Cgroup sample: {status['reason']} {action_summary} DUMB does not "
+                "stop running services or jobs.",
+                metadata={
+                    "condition_key": condition_key,
+                    "state": current_state,
+                    "source": source,
+                    "reason": status["reason"],
+                },
+            )
+            if queued:
+                self._notified_condition_key = condition_key
+            return
+
+        if current_state == "normal" and cgroup_sample and self._notified_condition_key:
+            condition_key = self._notified_condition_key
+            self._notified_condition_key = None
+            notify_event(
+                "recovery",
+                "success",
+                "DUMB resource pressure recovered",
+                "Cgroup resource pressure stayed below the protective thresholds "
+                "for the recovery interval. Deferred work can resume on the next "
+                "scheduler pass; running services were not stopped.",
+                metadata={
+                    "condition_key": condition_key,
+                    "recovered_event_type": "resource.guard.pressure",
+                    "source": source,
+                },
+            )
 
     def status(self):
         with self._lock:

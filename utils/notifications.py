@@ -43,6 +43,7 @@ SUPPORTED_EVENT_TYPES = (
     "resource.memory.high",
     "resource.disk.high",
     "resource.inode.high",
+    "resource.guard.pressure",
     "database.pressure",
     "database.collection.failed",
     "recovery",
@@ -66,6 +67,16 @@ STARTUP_SUPPRESSED_EVENT_TYPES = {
     "media.protection.recovery_failed",
     "recovery",
 }
+
+
+def _startup_event_is_suppressed(event_type, metadata=None):
+    resource_guard_recovery = (
+        event_type == "recovery"
+        and isinstance(metadata, dict)
+        and metadata.get("recovered_event_type") == "resource.guard.pressure"
+    )
+    return event_type in STARTUP_SUPPRESSED_EVENT_TYPES and not resource_guard_recovery
+
 
 DEFAULT_NOTIFICATION_CONFIG = {
     "enabled": False,
@@ -523,7 +534,7 @@ class NotificationManager:
         if (
             not force
             and startup_complete is False
-            and event_type in STARTUP_SUPPRESSED_EVENT_TYPES
+            and _startup_event_is_suppressed(event_type, metadata)
         ):
             self._log(
                 "debug",

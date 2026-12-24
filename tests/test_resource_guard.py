@@ -1,6 +1,11 @@
 import unittest
 from unittest.mock import patch
 
+from utils.notifications import (
+    STARTUP_SUPPRESSED_EVENT_TYPES,
+    SUPPORTED_EVENT_TYPES,
+    _startup_event_is_suppressed,
+)
 from utils.resource_guard import (
     ResourceGuard,
     ResourceSample,
@@ -168,6 +173,18 @@ class ResourceGuardTests(unittest.TestCase):
             memory_available_bytes=1000 - int((percent or 0) * 10),
         )
 
+    def test_pressure_event_is_available_during_startup(self):
+        self.assertIn("resource.guard.pressure", SUPPORTED_EVENT_TYPES)
+        self.assertNotIn("resource.guard.pressure", STARTUP_SUPPRESSED_EVENT_TYPES)
+        self.assertFalse(_startup_event_is_suppressed("resource.guard.pressure"))
+        self.assertFalse(
+            _startup_event_is_suppressed(
+                "recovery",
+                {"recovered_event_type": "resource.guard.pressure"},
+            )
+        )
+        self.assertTrue(_startup_event_is_suppressed("recovery"))
+
     def test_pressure_requires_sustained_samples_and_releases_after_hysteresis(self):
         self.assertEqual(self.guard.observe(self.sample("elevated"))["state"], "normal")
         self.assertEqual(self.guard.observe(self.sample("elevated"))["state"], "normal")
@@ -192,6 +209,58 @@ class ResourceGuardTests(unittest.TestCase):
         self.assertTrue(status["eligible_actions"]["defer_scheduled_updates"])
         self.assertTrue(status["eligible_actions"]["limit_preinstall_parallelism"])
         self.assertEqual(status["thresholds"]["critical_memory_percent"], 92)
+
+    @patch("utils.resource_guard.notify_event", return_value=["queued"])
+    def test_pressure_notifications_follow_state_transitions(self, notify_event):
+        for _ in range(3):
+            self.guard.observe(self.sample("elevated"))
+        self.assertEqual(notify_event.call_count, 1)
+        self.assertEqual(notify_event.call_args.args[0], "resource.guard.pressure")
+        self.assertEqual(notify_event.call_args.args[1], "warning")
+        self.assertEqual(
+            notify_event.call_args.kwargs["metadata"]["condition_key"],
+            "resource_guard:elevated",
+        )
+        self.assertIn(
+            "does not stop running services or jobs", notify_event.call_args.args[3]
+        )
+
+        self.guard.observe(self.sample("critical"))
+        self.guard.observe(self.sample("critical"))
+        self.assertEqual(notify_event.call_count, 2)
+        self.assertEqual(notify_event.call_args.args[1], "critical")
+        self.assertEqual(
+            notify_event.call_args.kwargs["metadata"]["condition_key"],
+            "resource_guard:critical",
+        )
+
+        self.guard.observe(self.sample("normal"))
+        self.now = 120
+        self.guard.observe(self.sample("normal"))
+        self.assertEqual(notify_event.call_count, 3)
+        self.assertEqual(notify_event.call_args.args[0], "recovery")
+        self.assertEqual(
+            notify_event.call_args.kwargs["metadata"]["recovered_event_type"],
+            "resource.guard.pressure",
+        )
+
+    @patch("utils.resource_guard.notify_event", return_value=["queued"])
+    def test_unreliable_sample_does_not_report_recovery(self, notify_event):
+        for _ in range(3):
+            self.guard.observe(self.sample("elevated"))
+        self.guard.observe(self.sample("normal", source="unknown"))
+        self.assertEqual(notify_event.call_count, 1)
+
+        self.guard.observe(self.sample("normal"))
+        self.assertEqual(notify_event.call_count, 2)
+        self.assertEqual(notify_event.call_args.args[0], "recovery")
+
+    @patch("utils.resource_guard.notify_event")
+    def test_host_pressure_does_not_claim_cgroup_protection(self, notify_event):
+        for _ in range(3):
+            self.guard.observe(self.sample("elevated", source="host"))
+
+        notify_event.assert_not_called()
 
     def test_status_distinguishes_pressure_from_disabled_actions(self):
         for _ in range(3):
