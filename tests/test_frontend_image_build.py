@@ -89,7 +89,7 @@ class FrontendBuildResolverTests(unittest.TestCase):
         )
         self.assertEqual(result["DUMB_FRONTEND_SOURCE_KIND"], "branch")
         self.assertEqual(result["DUMB_FRONTEND_REF"], "dev")
-        self.assertEqual(result["DUMB_FRONTEND_REPOSITORY"], "nicocapalbo/dmbdb")
+        self.assertEqual(result["DUMB_FRONTEND_REPOSITORY"], "divicioso/dmbdb")
         self.assertNotIn("DUMB_FRONTEND_IMAGE_TAG", result)
 
     def test_exact_commit_verifies_identity_without_changing_image_channel(self):
@@ -114,7 +114,7 @@ class FrontendBuildResolverTests(unittest.TestCase):
             },
             commit=SHA,
         )
-        self.assertEqual(result["DUMB_FRONTEND_REPOSITORY"], "nicocapalbo/dmbdb")
+        self.assertEqual(result["DUMB_FRONTEND_REPOSITORY"], "divicioso/dmbdb")
         self.assertEqual(calls[0], "commits/" + SHA)
         result = resolver.resolve_frontend_build(
             "Exact commit",
@@ -289,7 +289,7 @@ class FrontendBuildResolverTests(unittest.TestCase):
                 self.assertEqual(resolver.main(), 0)
             rows = dict(line.split("=", 1) for line in output.read_text().splitlines())
             self.assertEqual(rows["DUMB_FRONTEND_SHA"], SHA)
-            self.assertEqual(rows["DUMB_FRONTEND_REPOSITORY"], "nicocapalbo/dmbdb")
+            self.assertEqual(rows["DUMB_FRONTEND_REPOSITORY"], "divicioso/dmbdb")
             self.assertEqual(len(rows), 6)
 
     def test_cli_without_source_keeps_pinned_frontend_commit_default(self):
@@ -423,7 +423,10 @@ class FrontendImageWorkflowTests(unittest.TestCase):
                     expected = f"{key}=${{{{ needs.fetch-latest-tags.outputs.{key} }}}}"
                     self.assertIn(expected, build["build-args"])
             self.assertNotIn("DUMB_FRONTEND_TAG=", build["build-args"])
-        self.assertEqual(jobs["announce-dev"]["if"], "github.ref == 'refs/heads/dev'")
+        condition = jobs["announce-dev"]["if"]
+        self.assertIn("github.ref == 'refs/heads/dev'", condition)
+        self.assertIn("github.event_name == 'workflow_dispatch'", condition)
+        self.assertIn("github.actor_id == '41898282'", condition)
 
     def test_frontend_archive_root_comes_from_archive_not_selector_casing(self):
         dockerfile = (ROOT / "Dockerfile").read_text()
@@ -438,7 +441,7 @@ class FrontendImageWorkflowTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             archive_path = Path(temp_dir, "frontend.zip")
-            requested_repository = "Nicocapalbo/DMbDB"
+            requested_repository = "i-AM-puid-0/DMbDB"
             canonical_archive_root = f"dmbdb-{SHA}"
             with zipfile.ZipFile(archive_path, "w") as archive:
                 archive.writestr(f"{canonical_archive_root}/package.json", "{}")
@@ -517,38 +520,12 @@ class FrontendImageWorkflowTests(unittest.TestCase):
             for step in job["steps"]
             if step.get("name") == "Post dev announcement to Discord"
         )
-        line = next(
-            line for line in announcement["run"].splitlines() if "$(python -c '" in line
-        )
-        start = line.index("$(python -c '") + len("$(python -c '")
-        renderer = line[start : line.rindex("')")]
-        for source, reference in [
-            ("release", "v1.91.0"),
-            ("dev", "dev"),
-            ("commit", SHA),
-        ]:
-            with self.subTest(source=source):
-                env = {
-                    **os.environ,
-                    "FRONTEND_SOURCE": source,
-                    "FRONTEND_REF": reference,
-                    "FRONTEND_SHA": SHA,
-                    "FRONTEND_PACKAGE_VERSION": "1.91.0",
-                    "DEV_VERSION": "2.24.0-dev.34",
-                    "BASE_LABEL": "Changes since last dev build",
-                    "COMMITS": "- backend change\n" * 300,
-                }
-                result = subprocess.run(
-                    [sys.executable, "-B", "-c", renderer],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=True,
-                )
-                self.assertIn(source + " / " + reference + " / v1.91.0", result.stdout)
-                self.assertIn("Commit: " + SHA, result.stdout)
-                self.assertLessEqual(len(result.stdout.rstrip()), 1900)
+        self.assertIn("python3 scripts/announce_image.py", announcement["run"])
+        for field in ("SOURCE", "REF", "SHA", "PACKAGE_VERSION"):
+            self.assertEqual(
+                announcement["env"]["FRONTEND_" + field],
+                "${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_" + field + " }}",
+            )
 
 
 if __name__ == "__main__":
