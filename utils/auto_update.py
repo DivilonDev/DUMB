@@ -107,6 +107,12 @@ from utils.autobrr_installer import (
     AutobrrInstallError,
     install_autobrr_runtime,
 )
+from utils.jellyplex_watched_installer import (
+    JELLYPLEX_WATCHED_COMMIT,
+    JELLYPLEX_WATCHED_RELEASE_VERSION,
+    JellyPlexWatchedInstallError,
+    install_jellyplex_watched_runtime,
+)
 from utils.aiostreams_installer import (
     AIOSTREAMS_OCI_REFERENCE,
     AIOStreamsInstallError,
@@ -493,6 +499,7 @@ class Update:
             "silo",
             "cleanuparr",
             "autobrr",
+            "jellyplex_watched",
         }:
             return True
         if key in {
@@ -1091,6 +1098,17 @@ class Update:
             )
         if key == "autobrr":
             return self._manual_check_autobrr(
+                process_name,
+                config,
+                block_reason,
+                checked_at,
+                auto_update_enabled,
+                interval_hours,
+                start_time,
+                next_check_at,
+            )
+        if key == "jellyplex_watched":
+            return self._manual_check_jellyplex_watched(
                 process_name,
                 config,
                 block_reason,
@@ -1951,6 +1969,61 @@ class Update:
             "configured_target_installed": installed,
         }
 
+    def _manual_check_jellyplex_watched(
+        self,
+        process_name,
+        config,
+        block_reason,
+        checked_at,
+        auto_update_enabled,
+        interval_hours,
+        start_time,
+        next_check_at,
+    ):
+        target = str(config.get("release_version") or "").strip()
+        commit = str(config.get("commit_sha") or "").strip().lower()
+        if (
+            target != JELLYPLEX_WATCHED_RELEASE_VERSION
+            or commit != JELLYPLEX_WATCHED_COMMIT
+        ):
+            return {
+                "status": "error",
+                "reason": "source_check_failed",
+                "message": "JellyPlex-Watched must use the reviewed release and commit pin.",
+                "checked_at": checked_at,
+                "auto_update_enabled": False,
+                "auto_update_interval": interval_hours,
+                "auto_update_start_time": start_time,
+                "next_check_at": None,
+            }
+        current, error = Versions().version_check(
+            process_name=process_name,
+            key="jellyplex_watched",
+        )
+        installed = current == target
+        return {
+            "status": (
+                "no_update"
+                if installed
+                else ("blocked" if block_reason else "update_available")
+            ),
+            "reason": block_reason,
+            "message": (
+                f"Pinned JellyPlex-Watched {target} is installed"
+                if installed
+                else f"Pinned JellyPlex-Watched {target} is ready to install"
+            ),
+            "current_version": current or ("unknown" if error else None),
+            "available_version": target,
+            "checked_at": checked_at,
+            "auto_update_enabled": False,
+            "auto_update_interval": interval_hours,
+            "auto_update_start_time": start_time,
+            "next_check_at": None if block_reason else next_check_at,
+            "configured_target_kind": "release",
+            "configured_target_installed": installed,
+        }
+
     def _update_sabnzbd(
         self,
         process_name,
@@ -2056,6 +2129,76 @@ class Update:
         if not process:
             return False, f"Failed to start {process_name}: {error}"
         return True, f"Updated {process_name} to {target}."
+
+    def _update_jellyplex_watched(
+        self,
+        process_name,
+        config,
+        key,
+        instance_name,
+        *,
+        force=False,
+    ):
+        target = str(config.get("release_version") or "").strip()
+        commit = str(config.get("commit_sha") or "").strip().lower()
+        if (
+            target != JELLYPLEX_WATCHED_RELEASE_VERSION
+            or commit != JELLYPLEX_WATCHED_COMMIT
+        ):
+            return (
+                False,
+                "JellyPlex-Watched must use the reviewed release and commit pin.",
+            )
+        current, _error = Versions().version_check(
+            process_name=process_name,
+            instance_name=instance_name,
+            key="jellyplex_watched",
+        )
+        if not force and current == target:
+            return False, f"No updates available for {process_name}."
+
+        try:
+            with _get_install_lock("jellyplex_watched"):
+                process = self.process_handler.process_names.get(process_name)
+                if process is not None:
+                    if self.stop_process(process_name) is False:
+                        raise JellyPlexWatchedInstallError(
+                            "JellyPlex-Watched could not be stopped safely; runtime replacement was refused."
+                        )
+                    if (
+                        process.poll() is None
+                        or self.process_handler._process_group_alive(process.pid)
+                    ):
+                        raise JellyPlexWatchedInstallError(
+                            "JellyPlex-Watched did not fully stop; the current runtime was preserved."
+                        )
+                with self.process_handler.setup_tracker_lock:
+                    self.process_handler.setup_tracker.discard(process_name)
+                install_jellyplex_watched_runtime(
+                    config,
+                    self.process_handler,
+                    downloader=self.downloader,
+                    force=True,
+                    owner=(
+                        int(CONFIG_MANAGER.get("puid") or 0),
+                        int(CONFIG_MANAGER.get("pgid") or 0),
+                    ),
+                )
+        except (
+            JellyPlexWatchedInstallError,
+            OSError,
+            ValueError,
+            RuntimeError,
+        ) as error:
+            return False, f"Failed JellyPlex-Watched update: {error}"
+
+        success, error = configure_project(self.process_handler, process_name)
+        if not success:
+            return False, f"Failed to configure updated {process_name}: {error}"
+        process, error = self.start_process(process_name, config, key, instance_name)
+        if not process:
+            return False, f"Failed to start {process_name}: {error}"
+        return True, f"Reinstalled pinned {process_name} {target}."
 
     def _manual_check_aiostreams(
         self,
@@ -3544,6 +3687,11 @@ class Update:
 
         if key == "autobrr":
             return self._update_autobrr(
+                process_name, config, key, instance_name, force=True
+            )
+
+        if key == "jellyplex_watched":
+            return self._update_jellyplex_watched(
                 process_name, config, key, instance_name, force=True
             )
 
@@ -6145,6 +6293,10 @@ class Update:
             return self._update_sabnzbd(process_name, config, key, instance_name)
         if key == "autobrr":
             return self._update_autobrr(process_name, config, key, instance_name)
+        if key == "jellyplex_watched":
+            return self._update_jellyplex_watched(
+                process_name, config, key, instance_name
+            )
         if key == "audiobookshelf":
             return self._update_audiobookshelf(process_name, config, key, instance_name)
         if key == "chaptarr":

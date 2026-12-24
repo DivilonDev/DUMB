@@ -1835,6 +1835,33 @@
     ],
     "env": {}
   },
+  "jellyplex_watched": {
+    "enabled": false,
+    "process_name": "JellyPlex-Watched",
+    "repo_owner": "luigi311",
+    "repo_name": "JellyPlex-Watched",
+    "release_version_enabled": true,
+    "release_version": "v9.1.0",
+    "commit_sha": "96a042b0563a397e47abd7ed7461bc5eae59a0aa",
+    "branch_enabled": false,
+    "branch": "main",
+    "suppress_logging": false,
+    "log_level": "INFO",
+    "auto_update": false,
+    "auto_update_mode": "install",
+    "auto_update_interval": 24,
+    "auto_update_start_time": "04:00",
+    "runtime_dir": "/opt/jellyplex-watched",
+    "config_dir": "/config/jellyplex-watched",
+    "config_file": "/config/jellyplex-watched/config.yaml",
+    "log_file": "/log/jellyplex-watched-process.log",
+    "write_sync_enabled": false,
+    "command": [
+      "/opt/jellyplex-watched/venv/bin/python",
+      "/opt/jellyplex-watched/main.py"
+    ],
+    "env": {}
+  },
   "navidrome": {
     "enabled": false,
     "process_name": "Navidrome",

@@ -98,6 +98,10 @@ ROLES = {
         "Tracker and release automation",
         ("autobrr",),
     ),
+    "watched-history": (
+        "Watched history sync",
+        ("jellyplex_watched",),
+    ),
 }
 
 CORE_KEYS = frozenset(
@@ -146,6 +150,7 @@ OPTIONAL_KEYS = frozenset(
         "authelia",
         "cloudflared",
         "autobrr",
+        "jellyplex_watched",
     )
 )
 ARR_KEYS = frozenset(("radarr", "sonarr", "lidarr", "whisparr"))
@@ -159,6 +164,7 @@ SERVICE_NAMES = {
     "altmount": "AltMount",
     "audiobookshelf": "Audiobookshelf",
     "autobrr": "Autobrr",
+    "jellyplex_watched": "JellyPlex-Watched",
     "sabnzbd": "SABnzbd",
     "authelia": "Authelia",
     "bazarr": "Bazarr",
@@ -502,6 +508,20 @@ MANUAL_TASKS = {
             True,
         ),
     ),
+    "jellyplex_watched": (
+        (
+            "server_config",
+            "Configure media servers and review sync directions",
+            "Edit `/config/jellyplex-watched/config.yaml` to add at least two Plex, Jellyfin, or Emby servers. DUMB does not import server tokens. Review each `sync_to` direction, user mapping, and library mapping while Write sync stays disabled and dry-run remains enforced.",
+            True,
+        ),
+        (
+            "write_sync_opt_in",
+            "Explicitly allow watched-history writes",
+            "After reviewing the YAML and a dry-run, enable Write sync in DUMB settings to allow JellyPlex-Watched to apply watched and in-progress history changes.",
+            True,
+        ),
+    ),
     "tautulli": (
         (
             "account",
@@ -624,6 +644,8 @@ def docs_url(key: str) -> str:
         return "https://unpackerr.zip/docs/install/configuration/"
     if key == "autobrr":
         return "https://autobrr.com/"
+    if key == "jellyplex_watched":
+        return "https://github.com/luigi311/JellyPlex-Watched"
     if key in {"navidrome", "kavita", "kometa"}:
         return f"https://dumbarr.com/services/optional/#{key}"
     if key == "plex":

@@ -949,6 +949,7 @@ OPTIONAL_SERVICES = {
     "cloudflared": "Cloudflared",
     "unpackerr": "Unpackerr",
     "autobrr": "Autobrr",
+    "jellyplex_watched": "JellyPlex-Watched",
 }
 
 OPTIONAL_SERVICES_DESCRIPTIONS = {
@@ -960,6 +961,15 @@ Autobrr
 - Built-in Autobrr authentication stays enabled. DUMB binds to loopback; add a trusted route in DUMB Traefik/Traefik Proxy Admin to `http://127.0.0.1:<reserved port>` if you want browser access. DUMB does not create that route automatically; expose Traefik intentionally.
 
 Documentation: https://autobrr.com/""",
+    "jellyplex_watched": """\
+JellyPlex-Watched
+- Optional watched-history sync between Plex, Jellyfin, and Emby.
+- DUMB pins source v9.1.0 at a verified commit and keeps the YAML configuration under `/config/jellyplex-watched` with private file permissions.
+- Add at least two server endpoints and credentials to that YAML file yourself. DUMB does not import tokens or settings from Plex, Jellyfin, or Emby.
+- Dry-run is enforced by default. Review every `sync_to` direction, user mapping, and library mapping before enabling the explicit Write sync setting in DUMB.
+- The service has no web listener and needs no additional port or container privileges.
+
+Documentation: https://github.com/luigi311/JellyPlex-Watched""",
     "unpackerr": """\
 Unpackerr
 - Optional archive extraction for explicitly configured Arr apps or watched folders.
@@ -1139,6 +1149,7 @@ SERVICE_OPTION_DESCRIPTIONS = {
     "suppress_logging": "If true, silences all service log output.",
     "log_level": "Verbosity level for logs (e.g. DEBUG, INFO, WARN).",
     "port": "TCP port the service will listen on.",
+    "write_sync_enabled": "Allow JellyPlex-Watched to write watched and in-progress history to configured servers. Keep disabled to enforce dry-run.",
     "jellyfin_port": "TCP port for Silo's Jellyfin compatibility listener (default 8071).",
     "audiobookshelf_port": "TCP port for Silo's Audiobookshelf compatibility listener (default 8072).",
     "frontend_port": "TCP port the InfiniDysk frontend will listen on.",
