@@ -12,8 +12,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 BACKEND = "I-am-PUID-0/DUMB"
 FRONTEND = "I-am-PUID-0/dmbdb"
-FORK_BACKEND = "divicioso/DUMB"
-FORK_FRONTEND = "divicioso/dmbdb"
+FORK_BACKEND = "DivilonDev/DUMB"
+FORK_FRONTEND = "DivilonDev/dmbdb"
+REPOSITORY_IDS = {
+    BACKEND: "863771951",
+    FORK_BACKEND: "1326534847",
+}
 REPOSITORY = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}"
 )
@@ -235,6 +239,8 @@ def announce(env, webhook):
     run = env["GITHUB_RUN_ID"]
     if (
         env["GITHUB_REPOSITORY"] not in {BACKEND, FORK_BACKEND}
+        or env.get("GITHUB_REPOSITORY_ID")
+        != REPOSITORY_IDS.get(env["GITHUB_REPOSITORY"])
         or not run.isdigit()
         or env["GITHUB_ACTIONS"] != "true"
         or branch not in {"dev", "master"}

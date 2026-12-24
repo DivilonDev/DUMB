@@ -38,7 +38,8 @@ class HelperAssignmentConfigTests(unittest.TestCase):
         for owner, name, expected in (
             ("NicoCapalbo", "dmbdb", "I-am-PUID-0"),
             ("custom", "dmbdb", "custom"),
-            ("divicioso", "dmbdb", "divicioso"),
+            ("divicioso", "dmbdb", "DivilonDev"),
+            ("DivilonDev", "dmbdb", "DivilonDev"),
             ("nicocapalbo", "other", "nicocapalbo"),
         ):
             with (

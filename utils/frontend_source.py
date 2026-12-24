@@ -37,9 +37,11 @@ _CACHE_LOCK = threading.Lock()
 
 
 def canonical_frontend_repository(repository):
-    """The transferred dashboard retains its history; forks remain distinct."""
+    """Canonicalize the transferred dashboard and renamed DUMB fork only."""
     if repository.casefold() == "nicocapalbo/dmbdb":
         return "I-am-PUID-0/dmbdb"
+    if repository.casefold() == "divicioso/dmbdb":
+        return "DivilonDev/dmbdb"
     return repository
 
 

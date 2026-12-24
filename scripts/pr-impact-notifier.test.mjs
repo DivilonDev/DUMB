@@ -61,7 +61,7 @@ test("collects all API pages using read-only GitHub request headers", async () =
     [],
   ];
   const files = await collectPullFiles({
-    owner: "divicioso",
+    owner: "DivilonDev",
     repo: "DUMB",
     pullNumber: 42,
     token: "test-token",
@@ -76,7 +76,7 @@ test("collects all API pages using read-only GitHub request headers", async () =
   assert.equal(files.length, 4);
   assert.equal(requests.length, 3);
   assert.equal(requests[0].url.searchParams.get("page"), "1");
-  assert.match(requests[0].url.pathname, /^\/api\/v3\/repos\/divicioso\/DUMB\/pulls\/42\/files$/);
+  assert.match(requests[0].url.pathname, /^\/api\/v3\/repos\/DivilonDev\/DUMB\/pulls\/42\/files$/);
   assert.equal(requests[1].url.searchParams.get("page"), "2");
   assert.equal(requests[0].options.headers.Authorization, "Bearer test-token");
   assert.equal(requests[0].options.headers["X-GitHub-Api-Version"], "2022-11-28");
@@ -85,7 +85,7 @@ test("collects all API pages using read-only GitHub request headers", async () =
 test("reports API errors without exposing the authorization header", async () => {
   await assert.rejects(
     collectPullFiles({
-      owner: "divicioso",
+      owner: "DivilonDev",
       repo: "DUMB",
       pullNumber: 42,
       token: "secret-token",

@@ -21,6 +21,7 @@ def environment(branch="dev"):
     return {
         "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": publish.BACKEND,
+        "GITHUB_REPOSITORY_ID": publish.REPOSITORY_IDS[publish.BACKEND],
         "GITHUB_SHA": HEAD,
         "GITHUB_RUN_ID": "15",
         "AMD64_DIGEST": "sha256:" + "1" * 64,
@@ -71,14 +72,15 @@ class Announcements(unittest.TestCase):
     def test_fork_announcement_uses_fork_identity_without_foreign_issue_links(self):
         env = dict(
             environment(),
-            GITHUB_REPOSITORY="divicioso/DUMB",
-            FRONTEND_REPOSITORY="divicioso/dmbdb",
+            GITHUB_REPOSITORY=publish.FORK_BACKEND,
+            GITHUB_REPOSITORY_ID=publish.REPOSITORY_IDS[publish.FORK_BACKEND],
+            FRONTEND_REPOSITORY=publish.FORK_FRONTEND,
         )
         history = HEAD + "\0feat: sync (#89)\n\nRefs #55\n"
         with patch.object(publish, "git", return_value=history):
             notice = "\n".join(publish.lines(env, BASE, None))
-        self.assertIn("github.com/divicioso/dmbdb/commit/" + FRONT, notice)
-        self.assertIn("github.com/divicioso/DUMB/commit/" + HEAD, notice)
+        self.assertIn("github.com/DivilonDev/dmbdb/commit/" + FRONT, notice)
+        self.assertIn("github.com/DivilonDev/DUMB/commit/" + HEAD, notice)
         self.assertNotIn("/pull/89", notice)
         self.assertNotIn("/issues/55", notice)
         self.assertNotIn("I-am-PUID-0", notice)
@@ -90,11 +92,20 @@ class Announcements(unittest.TestCase):
         jobs = workflow["jobs"]
         self.assertNotIn("cleanup-cache", jobs)
         for job in ("announce", "announce-dev"):
-            self.assertIn("github.repository == 'divicioso/DUMB'", jobs[job]["if"])
+            self.assertIn("github.repository_id == '1326534847'", jobs[job]["if"])
             self.assertIn("FRONTEND_REPOSITORY", jobs[job]["steps"][-1]["env"])
         self.assertIn(
             "vars.DUMB_FORK_ISSUE_AUTOMATION == 'true'", jobs["published-issues"]["if"]
         )
+
+    def test_publication_requires_the_exact_repository_id(self):
+        env = environment()
+        env["GITHUB_REPOSITORY_ID"] = "1503539386"
+        with patch.object(publish, "git", return_value=HEAD):
+            with self.assertRaisesRegex(
+                ValueError, "Unexpected image publication context"
+            ):
+                publish.announce(env, URL)
 
     def test_dashboard_uses_actual_previous_commit_or_compare_fallback(self):
         data = {
@@ -302,7 +313,8 @@ class Announcements(unittest.TestCase):
             jobs["announce"]["if"],
         )
         for job in ("announce", "announce-dev"):
-            self.assertIn("github.repository == 'I-am-PUID-0/DUMB'", jobs[job]["if"])
+            self.assertIn("github.repository_id == '863771951'", jobs[job]["if"])
+            self.assertIn("github.repository_id == '1326534847'", jobs[job]["if"])
             self.assertFalse(jobs[job]["steps"][0]["with"]["persist-credentials"])
             self.assertIn("build-and-push", jobs[job]["needs"])
             self.assertIn("fetch-latest-tags", jobs[job]["needs"])

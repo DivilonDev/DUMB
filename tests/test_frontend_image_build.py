@@ -89,7 +89,7 @@ class FrontendBuildResolverTests(unittest.TestCase):
         )
         self.assertEqual(result["DUMB_FRONTEND_SOURCE_KIND"], "branch")
         self.assertEqual(result["DUMB_FRONTEND_REF"], "dev")
-        self.assertEqual(result["DUMB_FRONTEND_REPOSITORY"], "divicioso/dmbdb")
+        self.assertEqual(result["DUMB_FRONTEND_REPOSITORY"], "DivilonDev/dmbdb")
         self.assertNotIn("DUMB_FRONTEND_IMAGE_TAG", result)
 
     def test_exact_commit_verifies_identity_without_changing_image_channel(self):
@@ -114,7 +114,7 @@ class FrontendBuildResolverTests(unittest.TestCase):
             },
             commit=SHA,
         )
-        self.assertEqual(result["DUMB_FRONTEND_REPOSITORY"], "divicioso/dmbdb")
+        self.assertEqual(result["DUMB_FRONTEND_REPOSITORY"], "DivilonDev/dmbdb")
         self.assertEqual(calls[0], "commits/" + SHA)
         result = resolver.resolve_frontend_build(
             "Exact commit",
@@ -289,7 +289,7 @@ class FrontendBuildResolverTests(unittest.TestCase):
                 self.assertEqual(resolver.main(), 0)
             rows = dict(line.split("=", 1) for line in output.read_text().splitlines())
             self.assertEqual(rows["DUMB_FRONTEND_SHA"], SHA)
-            self.assertEqual(rows["DUMB_FRONTEND_REPOSITORY"], "divicioso/dmbdb")
+            self.assertEqual(rows["DUMB_FRONTEND_REPOSITORY"], "DivilonDev/dmbdb")
             self.assertEqual(len(rows), 6)
 
     def test_cli_without_source_keeps_pinned_frontend_commit_default(self):
@@ -314,7 +314,7 @@ class FrontendBuildResolverTests(unittest.TestCase):
                 ) as client,
             ):
                 self.assertEqual(resolver.main(), 0)
-                client.assert_called_once_with("", override or "divicioso/dmbdb")
+                client.assert_called_once_with("", override or "DivilonDev/dmbdb")
 
     def test_github_redirect_refuses_to_forward_workflow_credentials(self):
         handler = resolver.NoRedirect()
@@ -481,7 +481,7 @@ class FrontendImageWorkflowTests(unittest.TestCase):
         ]["frontend"]
         self.assertEqual(
             (frontend_config["repo_owner"], frontend_config["repo_name"]),
-            ("divicioso", "dmbdb"),
+            ("DivilonDev", "dmbdb"),
         )
         self.assertEqual(frontend_config["commit_sha"], resolver.PINNED_FRONTEND_SHA)
         setup = self.workflow["jobs"]["setup"]["steps"]

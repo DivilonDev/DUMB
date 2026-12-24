@@ -23,7 +23,7 @@ class FrontendSourceFixture:
         self.chunk = self.runtime / "server" / "chunks" / "app.mjs"
         self.chunk.write_text("export const value = 'first';")
         self.info = {
-            "repository": "divicioso/dmbdb",
+            "repository": "DivilonDev/dmbdb",
             "source_kind": "branch",
             "requested_ref": "dev",
             "commit_sha": "0123456789abcdef0123456789abcdef01234567",
@@ -38,6 +38,20 @@ class FrontendSourceFixture:
 
 
 class FrontendSourceTests(FrontendSourceFixture, unittest.TestCase):
+    def test_exact_legacy_fork_owner_is_canonicalized_without_changing_upstream(self):
+        self.assertEqual(
+            frontend_source.canonical_frontend_repository("divicioso/dmbdb"),
+            "DivilonDev/dmbdb",
+        )
+        self.assertEqual(
+            frontend_source.canonical_frontend_repository("nicocapalbo/dmbdb"),
+            "I-am-PUID-0/dmbdb",
+        )
+        self.assertEqual(
+            frontend_source.canonical_frontend_repository("custom/dmbdb"),
+            "custom/dmbdb",
+        )
+
     def test_writer_binds_complete_runtime_and_returns_only_public_identity(self):
         manifest = self.write()
         self.assertEqual(manifest["package_version"], "1.2.3")

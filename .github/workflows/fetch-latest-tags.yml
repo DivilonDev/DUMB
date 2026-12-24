@@ -29,7 +29,7 @@ jobs:
 
       - name: Fetch latest release tags
         env:
-          DUMB_FRONTEND_REPOSITORY: ${{ vars.DUMB_FRONTEND_REPOSITORY || 'divicioso/dmbdb' }}
+          DUMB_FRONTEND_REPOSITORY: ${{ vars.DUMB_FRONTEND_REPOSITORY || 'DivilonDev/dmbdb' }}
         run: |
           if ! [[ "$DUMB_FRONTEND_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$ ]]; then
             echo "Invalid DUMB_FRONTEND_REPOSITORY; expected owner/repository." >&2
