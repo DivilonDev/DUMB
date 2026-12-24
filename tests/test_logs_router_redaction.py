@@ -109,6 +109,77 @@ class LogChunkRedactionTests(unittest.TestCase):
                 "latest output\n",
             )
 
+    def test_initial_dumb_log_response_obeys_tail_limit_and_keeps_cursor_metadata(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = Path(temp_dir) / "DUMB.log"
+            startup = (
+                "2026-01-02 - INFO - latest startup\n"
+                "latest preamble\n"
+                "DDDDDDDDDDDDD latest banner\n"
+            )
+            recent = "".join(
+                f"latest output {index:04d} api_key=fixture-secret " + "x" * 48 + "\n"
+                for index in range(80)
+            )
+            log_path.write_text(startup + recent)
+
+            with patch("api.routers.logs.find_log_file", return_value=log_path):
+                result = asyncio.run(
+                    get_log_file(
+                        process_name="DUMB API",
+                        cursor=None,
+                        tail_bytes=1024,
+                        file_id=None,
+                        logger=Mock(),
+                        current_user=None,
+                    )
+                )
+
+            self.assertLessEqual(len(result["chunk"].encode("utf-8")), 1024)
+            self.assertIn("latest output 0079", result["chunk"])
+            self.assertIn("api_key=[REDACTED]", result["chunk"])
+            self.assertNotIn("fixture-secret", result["chunk"])
+            self.assertEqual(result["size"], log_path.stat().st_size)
+            self.assertEqual(result["cursor"], log_path.stat().st_size)
+            self.assertTrue(result["file_id"])
+            self.assertTrue(result["reset"])
+            self.assertEqual(result["log"], result["chunk"])
+
+    def test_initial_dumb_log_keeps_only_the_latest_startup_when_it_fits_tail(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = Path(temp_dir) / "DUMB.log"
+            old_startup = (
+                "2026-01-01 - INFO - old startup\n"
+                "old preamble\n"
+                "DDDDDDDDDDDDD old banner\n"
+                "old output\n"
+            )
+            latest_startup = (
+                "2026-01-02 - INFO - latest startup\n"
+                "latest preamble\n"
+                "DDDDDDDDDDDDD latest banner\n"
+                "latest output\n"
+            )
+            log_path.write_text(old_startup + latest_startup)
+
+            with patch("api.routers.logs.find_log_file", return_value=log_path):
+                result = asyncio.run(
+                    get_log_file(
+                        process_name="DUMB API",
+                        cursor=None,
+                        tail_bytes=1024,
+                        file_id=None,
+                        logger=Mock(),
+                        current_user=None,
+                    )
+                )
+
+            self.assertEqual(result["chunk"], latest_startup)
+            self.assertNotIn("old startup", result["chunk"])
+            self.assertEqual(result["log"], latest_startup)
+
     def test_jellyfin_key_and_case_aliases_resolve_latest_rotating_log(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             log_dir = Path(temp_dir)
