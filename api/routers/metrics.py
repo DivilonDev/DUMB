@@ -24,9 +24,14 @@ from utils.metrics_postgres import (
     activate_metrics_postgresql,
 )
 from utils.prometheus_metrics import render_prometheus_system_metrics
+from utils.resource_guard import get_resource_guard
 
 metrics_router = APIRouter()
 _PROMETHEUS_TOKEN_SECRET_PATH = Path("/run/secrets/DUMB_PROMETHEUS_TOKEN")
+
+
+def _get_resource_guard():
+    return get_resource_guard(CONFIG_MANAGER)
 
 
 def _get_prometheus_token():
@@ -52,6 +57,15 @@ async def get_metrics_snapshot(
     current_user: str = Depends(get_optional_current_user),
 ):
     return await run_in_threadpool(collector.snapshot)
+
+
+@metrics_router.get("/resource-protection", summary="Resource protection status")
+async def get_resource_protection_status(
+    guard=Depends(_get_resource_guard),
+    current_user: str = Depends(get_optional_current_user),
+):
+    """Return the cached resource-pressure state and its safe public policy."""
+    return await run_in_threadpool(guard.status)
 
 
 @metrics_router.get("/prometheus", summary="Prometheus system metrics")

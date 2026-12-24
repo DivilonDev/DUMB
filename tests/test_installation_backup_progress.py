@@ -278,7 +278,7 @@ async def prove():
         detail=json.loads(response.body)["detail"]
         assert isinstance(detail,str) and detail==expected
         assert path not in reached
-    for path in ["/process/processes","/process/installation-backups/status","/process/backup-storage","/auth/session"]:
+    for path in ["/process/processes","/process/installation-backups/status","/process/backup-storage","/metrics/resource-protection","/auth/session"]:
         response=await guard(SimpleNamespace(method="GET",url=SimpleNamespace(path=path)),downstream)
         assert response.status_code==200
     for path in ["/auth/login","/auth/refresh","/auth/logout","/auth/verify"]:

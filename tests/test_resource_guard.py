@@ -188,6 +188,30 @@ class ResourceGuardTests(unittest.TestCase):
         status = self.guard.observe(self.sample("critical"))
         self.assertEqual(status["state"], "critical")
         self.assertTrue(status["defer_new_scheduled_work"])
+        self.assertTrue(status["pressure_active"])
+        self.assertTrue(status["eligible_actions"]["defer_scheduled_updates"])
+        self.assertTrue(status["eligible_actions"]["limit_preinstall_parallelism"])
+        self.assertEqual(status["thresholds"]["critical_memory_percent"], 92)
+
+    def test_status_distinguishes_pressure_from_disabled_actions(self):
+        for _ in range(3):
+            self.guard.observe(self.sample("elevated"))
+        self.config["dumb"]["resource_protection"].update(
+            enabled=False,
+            defer_scheduled_updates=False,
+            defer_scheduled_backups=False,
+            limit_preinstall_parallelism=False,
+        )
+
+        status = self.guard.status()
+
+        self.assertTrue(status["pressure_active"])
+        self.assertFalse(status["automation_eligible"])
+        self.assertFalse(status["defer_new_scheduled_work"])
+        self.assertFalse(status["eligible_actions"]["defer_scheduled_updates"])
+        self.assertFalse(status["eligible_actions"]["defer_scheduled_backups"])
+        self.assertFalse(status["eligible_actions"]["limit_preinstall_parallelism"])
+        self.assertFalse(status["policy"]["enabled"])
 
     def test_unknown_source_never_automates(self):
         status = self.guard.observe(self.sample("critical", source="unknown"))
@@ -201,6 +225,8 @@ class ResourceGuardTests(unittest.TestCase):
         status = self.guard.observe(self.sample("elevated", source="host"))
         self.assertEqual(status["source"], "host")
         self.assertFalse(status["defer_new_scheduled_work"])
+        self.assertTrue(status["pressure_active"])
+        self.assertFalse(status["automation_eligible"])
         self.assertIsNone(self.guard.defer_reason("update"))
         self.assertEqual(self.guard.preinstall_worker_limit(4), 4)
 
