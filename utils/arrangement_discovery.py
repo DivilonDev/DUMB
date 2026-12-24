@@ -610,6 +610,7 @@ def _public_route(action, config, payload, factory):
         "audiobookshelf": 13378,
         "pulsarr": 3003,
         "maintainerr": 6246,
+        "autobrr": 7474,
         "traefik_proxy_admin": 3004,
         "dumb_frontend": 3000,
     }

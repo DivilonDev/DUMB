@@ -1663,6 +1663,15 @@ class ProcessHandler:
             process_env = os.environ.copy()
             if env is not None:
                 process_env.update(env)
+            if key == "autobrr":
+                from utils.autobrr_config import build_autobrr_environment
+
+                try:
+                    process_env = build_autobrr_environment(
+                        process_env, config_for_wait or {}
+                    )
+                except ValueError as error:
+                    return False, str(error)
             if key == "silo":
                 # The native target is the prepared DUMB configuration. Inherited
                 # container settings must not select a different database/key.
@@ -1785,6 +1794,7 @@ class ProcessHandler:
                 "authelia",
                 "cloudflared",
                 "unpackerr",
+                "autobrr",
             }:
                 log_file = config.get("log_file")
                 if log_file:
@@ -2617,6 +2627,7 @@ class ProcessHandler:
                 (
                     "sabnzbd",
                     "unpackerr",
+                    "autobrr",
                     "decypharr",
                     "infinidysk",
                     "altmount",

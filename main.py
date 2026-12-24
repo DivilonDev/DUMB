@@ -1490,6 +1490,7 @@ def main():
             "mediastorm",
             "cloudflared",
             "unpackerr",
+            "autobrr",
         ]
         process_handler.set_startup_expected_services(
             _collect_expected_process_names(config, grouped_keys)

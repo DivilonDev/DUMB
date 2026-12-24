@@ -339,6 +339,26 @@ class Downloader:
                     )
                 zip_folder_name = None
 
+            elif key == "autobrr":
+                # Autobrr ships flat, Linux-only Go release archives with
+                # architecture-specific names. Reject unsupported platforms.
+                m = platform.machine().lower()
+                architecture = {
+                    "x86_64": "linux_x86_64",
+                    "amd64": "linux_x86_64",
+                    "x64": "linux_x86_64",
+                    "aarch64": "linux_arm64",
+                    "arm64": "linux_arm64",
+                    "armv6l": "linux_arm",
+                    "armv7l": "linux_arm",
+                    "armv7": "linux_arm",
+                    "armhf": "linux_arm",
+                    "arm": "linux_arm",
+                }.get(m)
+                if not architecture:
+                    return False, "Autobrr has no release asset for this architecture."
+                zip_folder_name = None
+
             elif key in [
                 "sonarr",
                 "radarr",
@@ -391,13 +411,15 @@ class Downloader:
                 "bazarr",
                 "sportarr",
                 "unpackerr",
+                "autobrr",
             }:
                 zip_folder_name = f"{repo_owner}-{repo_name}*"
 
             selected_asset = None
-            if key == "unpackerr":
+            if key in {"unpackerr", "autobrr"}:
+                asset_prefix = key
                 expected_name = (
-                    f"unpackerr_{str(release_version).removeprefix('v')}_"
+                    f"{asset_prefix}_{str(release_version).removeprefix('v')}_"
                     f"{architecture}.tar.gz"
                 ).lower()
                 selected_asset = next(

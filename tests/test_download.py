@@ -453,6 +453,45 @@ class DownloaderHelperTests(unittest.TestCase):
         self.assertTrue(success, error)
         self.assertIsNone(extract.call_args.args[2])
 
+    def test_autobrr_release_selects_official_x86_64_asset_name(self):
+        release_info = {
+            "tag_name": "v1.94.0",
+            "assets": [
+                {
+                    "id": 94,
+                    "name": "autobrr_1.94.0_linux_x86_64.tar.gz",
+                    "browser_download_url": "https://example.test/autobrr-x86_64.tar.gz",
+                }
+            ],
+        }
+        with (
+            patch.object(download.platform, "machine", return_value="x86_64"),
+            patch.object(
+                self.downloader,
+                "fetch_github_release_info",
+                return_value=(release_info, None),
+            ),
+            patch.object(
+                self.downloader,
+                "download_and_extract",
+                return_value=(True, None),
+            ) as extract,
+        ):
+            success, error = self.downloader.download_release_version(
+                process_name="Autobrr",
+                key="autobrr",
+                repo_owner="autobrr",
+                repo_name="autobrr",
+                release_version="v1.94.0",
+                target_dir="/unused",
+            )
+
+        self.assertTrue(success, error)
+        self.assertEqual(
+            extract.call_args.args[0],
+            "https://api.github.com/repos/autobrr/autobrr/releases/assets/94",
+        )
+
     def test_emby_release_selects_debian_asset_not_other_arm64_package(self):
         release_info = {
             "tag_name": "4.10.0.21",
