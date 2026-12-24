@@ -1846,6 +1846,34 @@
     ],
     "env": {}
   },
+  "autopulse": {
+    "enabled": false,
+    "process_name": "Autopulse",
+    "repo_owner": "dan-online",
+    "repo_name": "autopulse",
+    "release_version_enabled": true,
+    "release_version": "v2.2.0",
+    "commit_sha": "",
+    "branch_enabled": false,
+    "branch": "main",
+    "suppress_logging": false,
+    "log_level": "INFO",
+    "port": 2875,
+    "auto_update": false,
+    "auto_update_mode": "install",
+    "auto_update_interval": 24,
+    "auto_update_start_time": "04:00",
+    "runtime_dir": "/opt/autopulse",
+    "config_dir": "/config/autopulse",
+    "log_file": "/log/autopulse.log",
+    "command": [
+      "/opt/autopulse/autopulse",
+      "--config",
+      "/config/autopulse/config.yaml"
+    ],
+    "env": {},
+    "config_file": "/config/autopulse/config.yaml"
+  },
   "jellyplex_watched": {
     "enabled": false,
     "process_name": "JellyPlex-Watched",

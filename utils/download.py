@@ -359,6 +359,24 @@ class Downloader:
                     return False, "Autobrr has no release asset for this architecture."
                 zip_folder_name = None
 
+            elif key == "autopulse":
+                # Autopulse ships flat static Linux musl archives for amd64 and
+                # arm64. Keep the platform and filename selection exact.
+                m = platform.machine().lower()
+                architecture = {
+                    "x86_64": "x86_64-unknown-linux-musl",
+                    "amd64": "x86_64-unknown-linux-musl",
+                    "x64": "x86_64-unknown-linux-musl",
+                    "aarch64": "aarch64-unknown-linux-musl",
+                    "arm64": "aarch64-unknown-linux-musl",
+                }.get(m)
+                if not architecture:
+                    return (
+                        False,
+                        "Autopulse has no pinned Linux asset for this architecture.",
+                    )
+                zip_folder_name = None
+
             elif key in [
                 "sonarr",
                 "radarr",
@@ -412,15 +430,20 @@ class Downloader:
                 "sportarr",
                 "unpackerr",
                 "autobrr",
+                "autopulse",
             }:
                 zip_folder_name = f"{repo_owner}-{repo_name}*"
 
             selected_asset = None
-            if key in {"unpackerr", "autobrr"}:
+            if key in {"unpackerr", "autobrr", "autopulse"}:
                 asset_prefix = key
                 expected_name = (
-                    f"{asset_prefix}_{str(release_version).removeprefix('v')}_"
-                    f"{architecture}.tar.gz"
+                    f"{asset_prefix}-{architecture}.tar.gz"
+                    if key == "autopulse"
+                    else (
+                        f"{asset_prefix}_{str(release_version).removeprefix('v')}_"
+                        f"{architecture}.tar.gz"
+                    )
                 ).lower()
                 selected_asset = next(
                     (

@@ -105,6 +105,7 @@ DUMB is designed to reduce the glue work that usually comes with multi-service m
 | [Sportarr](https://github.com/Sportarr/Sportarr)                  | [Sportarr Team](https://sportarr.net/)                               | [Docs](https://wiki.sportarr.net/) • [Issues](https://github.com/Sportarr/Sportarr/issues)                                                      | [Donate](https://opencollective.com/sportarr)                                                    |
 | [Tautulli](https://tautulli.com/)                                | [Tautulli](https://github.com/Tautulli)                             | [Docs](https://github.com/Tautulli/Tautulli/wiki) • [Issues](https://github.com/Tautulli/Tautulli/issues)                                       | [Donate](https://tautulli.com/#donate)                                                            |
 | [Unpackerr](https://github.com/Unpackerr/unpackerr) | [Unpackerr contributors](https://github.com/Unpackerr/unpackerr/graphs/contributors) | [DUMB safe setup](docs/unpackerr.md) • [Upstream docs](https://unpackerr.zip/docs/install/configuration/) | — |
+| [Autopulse](https://github.com/dan-online/autopulse) | [dan-online](https://github.com/dan-online) | [DUMB safe setup](docs/autopulse.md) • [Upstream docs](https://github.com/dan-online/autopulse) | — |
 | [Whisparr](https://github.com/Whisparr/Whisparr)                  | [Whisparr Team](https://github.com/Whisparr)                         | [Docs](https://wiki.servarr.com/) • [Discord](https://whisparr.com/discord)                                                                       | [Sponsor](https://opencollective.com/whisparr)                                                   |
 
 ### Requests and watchlists
@@ -304,6 +305,7 @@ The included Compose file publishes only **3005**. These are container defaults,
 | AltMount | `8088` | Web interface and API for mounted media |
 | Audiobookshelf | `13378` | Audiobook and podcast playback, library management and WebSockets |
 | Authelia | `9091` | Sign-in portal and authentication API |
+| Autopulse | `2875` | Internal loopback listener for targeted media scans; do not publish directly |
 | Bazarr | `6767` | Subtitle management for Radarr and Sonarr |
 | Chaptarr | `8789` | Book and audiobook automation |
 | Cleanuparr | `11011` | Loopback only; use the embedded UI for queue cleanup |
