@@ -28,13 +28,23 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-      - name: Merge upstream dev and submit a protected-branch PR
+      - name: Prepare an upstream sync PR for normal checks and review
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           git remote add upstream https://github.com/I-am-PUID-0/DUMB.git
           git fetch --no-tags upstream dev
           before="$(git rev-parse HEAD)"
+          existing_sync_prs="$(gh pr list \
+            --repo DivilonDev/DUMB \
+            --base dev \
+            --state open \
+            --json headRefName,headRepositoryOwner \
+            --jq '[.[] | select(.headRepositoryOwner.login == "DivilonDev" and (.headRefName | startswith("sync/upstream-dev-")))] | length')"
+          if [ "$existing_sync_prs" != "0" ]; then
+            echo "An upstream sync PR is already awaiting checks or review; not creating another."
+            exit 0
+          fi
           if ! git merge --no-edit upstream/dev; then
             conflicts="$(git diff --name-only --diff-filter=U)"
             if [ "$conflicts" != "poetry.lock" ]; then
@@ -54,5 +64,4 @@ jobs:
           sync_branch="sync/upstream-dev-$GITHUB_RUN_ID"
           git checkout -b "$sync_branch"
           git push origin "$sync_branch"
-          gh pr create --repo DivilonDev/DUMB --base dev --head "$sync_branch" --title "Sync upstream dev ($GITHUB_RUN_ID)" --body "Automated hourly merge of I-am-PUID-0/DUMB dev into the DUMB fork."
-          gh pr merge "$sync_branch" --repo DivilonDev/DUMB --merge --delete-branch
+          gh pr create --repo DivilonDev/DUMB --base dev --head "$sync_branch" --title "chore(sync): merge upstream dev ($GITHUB_RUN_ID)" --body "Prepared upstream I-am-PUID-0/DUMB dev changes for the normal DUMB checks and review. This workflow leaves the pull request open."
