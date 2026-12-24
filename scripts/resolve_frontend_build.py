@@ -20,7 +20,7 @@ DEFAULT_REPOSITORY = "nicocapalbo/dmbdb"
 API_ROOT = f"https://api.github.com/repos/{DEFAULT_REPOSITORY}/"
 REPOSITORY_PART_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PINNED_FRONTEND_REPOSITORY = "divicioso/dmbdb"
-PINNED_FRONTEND_SHA = "6d4e289807d23fecf1e2dbc7c857617b7561f4c2"
+PINNED_FRONTEND_SHA = "2f759079df3a6b192d2dbe3a0ee80bdea0762ee3"
 SOURCE_CHOICES = {
     "Latest release": "release",
     "dmbdb dev": "dev",
