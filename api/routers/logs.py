@@ -17,6 +17,7 @@ DUMB_API_PROCESS_NAMES = {
     "dumb api",
     "dumb api service",
 }
+MAX_LOG_TAIL_BYTES = 8_388_608
 
 
 class LogFileResponse(BaseModel):
@@ -142,37 +143,59 @@ def find_log_file(process_name: str, logger):
     return None
 
 
-def filter_dumb_log(log_path, logger):
-    logger.debug(f"Filtering DUMB log for latest startup from {log_path}")
+def _filter_dumb_log_text(text: str, logger) -> str:
+    # Match the universal-newline behavior of the old text-mode reader.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.splitlines(keepends=True)
+    latest_start = None
+    window = []
+    for index, line in enumerate(lines):
+        window.append((index, line))
+        if len(window) > 3:
+            window.pop(0)
+        if (
+            len(window) == 3
+            and re.match(r"^.* - INFO - ", window[0][1])
+            and re.match(r"^\s*DDDDDDDDDDDDD", window[2][1])
+        ):
+            latest_start = window[0][0]
+
+    if latest_start is None:
+        logger.warning("No DUMB startup banner found in the bounded log tail")
+        return text
+
+    logger.debug("Found latest DUMB startup banner in the bounded log tail")
+    return "".join(lines[latest_start:])
+
+
+def _limit_log_text_to_bytes(text: str, limit: int) -> str:
+    """Keep the newest complete lines whose encoded text fits the requested tail."""
+    byte_limit = max(0, min(MAX_LOG_TAIL_BYTES, int(limit)))
+    lines = text.splitlines(keepends=True)
+    newest_lines = []
+    used_bytes = 0
+    for line in reversed(lines):
+        line_bytes = len(line.encode("utf-8", "replace"))
+        if used_bytes + line_bytes > byte_limit:
+            break
+        newest_lines.append(line)
+        used_bytes += line_bytes
+    return "".join(reversed(newest_lines))
+
+
+def _bounded_tail_bytes(value: int) -> int:
+    return max(1024, min(MAX_LOG_TAIL_BYTES, int(value)))
+
+
+def filter_dumb_log(log_path, logger, tail_bytes: int = 131072):
+    logger.debug("Filtering DUMB log for latest startup from %s", log_path)
     try:
-        with open(log_path, "r") as log_file:
-            latest_start = None
-            window = []
-            while True:
-                line_start = log_file.tell()
-                line = log_file.readline()
-                if not line:
-                    break
-                window.append((line_start, line))
-                if len(window) > 3:
-                    window.pop(0)
-                if (
-                    len(window) == 3
-                    and re.match(r"^.* - INFO - ", window[0][1])
-                    and re.match(r"^\s*DDDDDDDDDDDDD", window[2][1])
-                ):
-                    latest_start = window[0][0]
-
-            if latest_start is None:
-                logger.warning("No DUMB startup banner found; returning full log")
-                log_file.seek(0)
-            else:
-                logger.debug("Found latest DUMB startup banner")
-                log_file.seek(latest_start)
-            return log_file.read()
-
-    except Exception as e:
-        logger.error(f"Error filtering DUMB log file: {e}")
+        byte_limit = _bounded_tail_bytes(tail_bytes)
+        data, _, _, _, _ = _read_log_snapshot(Path(log_path), None, byte_limit)
+        text = data.decode("utf-8", "replace")
+        return _limit_log_text_to_bytes(_filter_dumb_log_text(text, logger), byte_limit)
+    except Exception as error:
+        logger.error("Error filtering DUMB log file: %s", error)
         return ""
 
 
@@ -257,7 +280,7 @@ async def get_log_file(
     tail_bytes: int = Query(
         131072,
         ge=1024,
-        le=8_388_608,
+        le=MAX_LOG_TAIL_BYTES,
         description="Initial bytes from end when no cursor",
     ),
     file_id: str | None = Query(
@@ -269,6 +292,7 @@ async def get_log_file(
     current_user: str = Depends(get_optional_current_user),
 ):
     loop = asyncio.get_running_loop()
+    bounded_tail_bytes = _bounded_tail_bytes(tail_bytes)
 
     def work():
         log_path = find_log_file(process_name, logger)
@@ -285,22 +309,29 @@ async def get_log_file(
         # Initial load (no cursor): for DUMB/DMB return from the last startup banner once,
         # otherwise a tail slice. Mark as reset so the client replaces its buffer.
         if cursor is None and _is_dumb_api_process(process_name):
-            snapshot_stat = log_path.stat()
-            size = snapshot_stat.st_size
-            text = redact_sensitive_log_data(filter_dumb_log(log_path, logger))
+            data, new_cursor, size, current_file_id, reset = _read_log_snapshot(
+                log_path,
+                None,
+                bounded_tail_bytes,
+                expected_file_id=file_id,
+            )
+            text = _filter_dumb_log_text(data.decode("utf-8", "replace"), logger)
+            text = _limit_log_text_to_bytes(
+                redact_sensitive_log_data(text), bounded_tail_bytes
+            )
             return {
                 "process_name": process_name,
                 "size": size,
-                "cursor": size,
+                "cursor": new_cursor,
                 "chunk": text,
-                "reset": True,
-                "file_id": _log_file_id(snapshot_stat),
+                "reset": reset,
+                "file_id": current_file_id,
             }
 
         data, new_cursor, size, current_file_id, reset = _read_log_snapshot(
             log_path,
             cursor,
-            int(tail_bytes),
+            bounded_tail_bytes,
             expected_file_id=file_id,
         )
         return {
