@@ -53,6 +53,7 @@ def _install_runtime_stubs():
     dependencies = types.ModuleType("utils.dependencies")
     dependencies.get_logger = lambda: None
     dependencies.get_process_handler = lambda: None
+    dependencies.get_updater = lambda: None
     dependencies.resolve_path = lambda path: path
     dependencies.get_optional_current_user = lambda: None
     sys.modules["utils.dependencies"] = dependencies

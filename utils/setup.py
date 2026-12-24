@@ -1849,6 +1849,33 @@ def setup_release_version(process_handler, config, process_name, key):
         except (OSError, ValueError, RuntimeError) as error:
             return False, str(error)
 
+    if key == "jellyplex_watched":
+        from utils.jellyplex_watched_installer import (
+            JellyPlexWatchedInstallError,
+            install_jellyplex_watched_runtime,
+        )
+
+        owner = (
+            int(CONFIG_MANAGER.get("puid") or 0),
+            int(CONFIG_MANAGER.get("pgid") or 0),
+        )
+        try:
+            install_jellyplex_watched_runtime(
+                config,
+                process_handler,
+                downloader=downloader,
+                force=True,
+                owner=owner,
+            )
+            return True, None
+        except (
+            JellyPlexWatchedInstallError,
+            OSError,
+            ValueError,
+            RuntimeError,
+        ) as error:
+            return False, str(error)
+
     if key in {"dumb_frontend", "cli_debrid", "zilean"}:
         from utils.image_runtime_overrides import (
             ImageRuntimeOverrideError,
@@ -3064,6 +3091,44 @@ def _setup_project_inner(
                 owner=owner,
             )
         except (OSError, ValueError, RuntimeError) as error:
+            return False, str(error)
+
+        if configure_phase:
+            with process_handler.setup_tracker_lock:
+                process_handler.setup_tracker.add(process_name)
+        return True, None
+
+    if key == "jellyplex_watched":
+        from utils.jellyplex_watched_config import (
+            JellyPlexWatchedConfigurationError,
+            validate_jellyplex_watched_config_file,
+        )
+        from utils.jellyplex_watched_installer import (
+            JellyPlexWatchedInstallError,
+            install_jellyplex_watched_runtime,
+        )
+
+        owner = (
+            int(CONFIG_MANAGER.get("puid") or 0),
+            int(CONFIG_MANAGER.get("pgid") or 0),
+        )
+        try:
+            install_jellyplex_watched_runtime(
+                config,
+                process_handler,
+                downloader=downloader,
+                force=install_phase,
+                owner=owner,
+            )
+            if configure_phase:
+                validate_jellyplex_watched_config_file(config)
+        except (
+            JellyPlexWatchedConfigurationError,
+            JellyPlexWatchedInstallError,
+            OSError,
+            ValueError,
+            RuntimeError,
+        ) as error:
             return False, str(error)
 
         if configure_phase:
@@ -13048,11 +13113,15 @@ def setup_python_environment(process_handler, key, config_dir):
             return True, None
 
         def _resolve_python_venv_command():
-            if key not in ("riven_backend", "neutarr", "kometa"):
+            if key not in ("riven_backend", "neutarr", "kometa", "jellyplex_watched"):
                 return ["python", "-m", "venv", "--clear", "venv"], None
 
-            if key in ("neutarr", "kometa"):
-                runtime_name = "NeutArr" if key == "neutarr" else "Kometa"
+            if key in ("neutarr", "kometa", "jellyplex_watched"):
+                runtime_name = {
+                    "neutarr": "NeutArr",
+                    "kometa": "Kometa",
+                    "jellyplex_watched": "JellyPlex-Watched",
+                }[key]
                 preferred_python = "python3.12"
                 if shutil.which(preferred_python):
                     # python3.12-venv is a separate package on Debian/Ubuntu;

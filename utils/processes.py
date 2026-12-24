@@ -1287,6 +1287,20 @@ class ProcessHandler:
                     )
                     return False, f"Unpackerr startup blocked: {error}"
 
+            if key == "jellyplex_watched":
+                from utils.jellyplex_watched_config import (
+                    JellyPlexWatchedConfigurationError,
+                    validate_jellyplex_watched_config_file,
+                )
+
+                try:
+                    validate_jellyplex_watched_config_file(config_for_wait or {})
+                except JellyPlexWatchedConfigurationError as error:
+                    self.logger.warning(
+                        "JellyPlex-Watched startup blocked because its server config is not ready."
+                    )
+                    return False, f"JellyPlex-Watched startup blocked: {error}"
+
             if key == "kometa":
                 from utils.kometa_settings import kometa_launch_command
 
@@ -1672,6 +1686,18 @@ class ProcessHandler:
                     )
                 except ValueError as error:
                     return False, str(error)
+            if key == "jellyplex_watched":
+                from utils.jellyplex_watched_config import (
+                    JellyPlexWatchedConfigurationError,
+                    build_jellyplex_watched_environment,
+                )
+
+                try:
+                    process_env = build_jellyplex_watched_environment(
+                        process_env, config_for_wait or {}
+                    )
+                except JellyPlexWatchedConfigurationError as error:
+                    return False, str(error)
             if key == "silo":
                 # The native target is the prepared DUMB configuration. Inherited
                 # container settings must not select a different database/key.
@@ -1795,6 +1821,7 @@ class ProcessHandler:
                 "cloudflared",
                 "unpackerr",
                 "autobrr",
+                "jellyplex_watched",
             }:
                 log_file = config.get("log_file")
                 if log_file:

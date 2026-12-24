@@ -443,6 +443,7 @@ class Versions:
                 "cleanuparr",
                 "unpackerr",
                 "autobrr",
+                "jellyplex_watched",
             }:
                 config = CONFIG_MANAGER.get_instance(instance_name, key)
                 if not config:
@@ -782,6 +783,7 @@ class Versions:
                             or key == "kometa"
                             or key == "kavita"
                             or key == "autobrr"
+                            or key == "jellyplex_watched"
                         ):
                             version = f.read().strip()
                         if version:
@@ -901,6 +903,14 @@ class Versions:
                 config = CONFIG_MANAGER.get_instance(None, "autobrr") or {}
                 version_path = version_path or os.path.join(
                     config.get("runtime_dir") or "/opt/autobrr", "version.txt"
+                )
+                with open(version_path, "w") as f:
+                    f.write(version)
+            elif key == "jellyplex_watched":
+                config = CONFIG_MANAGER.get_instance(None, "jellyplex_watched") or {}
+                version_path = version_path or os.path.join(
+                    config.get("runtime_dir") or "/opt/jellyplex-watched",
+                    "version.txt",
                 )
                 with open(version_path, "w") as f:
                     f.write(version)
