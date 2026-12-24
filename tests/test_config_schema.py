@@ -218,7 +218,7 @@ class DumbConfigSchemaTests(unittest.TestCase):
 
     def test_source_build_services_declare_full_commit_sha_pins(self):
         expected_commit_shas = {
-            ("dumb", "frontend"): "6d4e289807d23fecf1e2dbc7c857617b7561f4c2"
+            ("dumb", "frontend"): "2f759079df3a6b192d2dbe3a0ee80bdea0762ee3"
         }
         service_paths = (
             ("dumb", "frontend"),
