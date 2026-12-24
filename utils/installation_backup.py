@@ -3225,6 +3225,22 @@ class InstallationBackupManager:
             return
         if self.clock() < due:
             return
+        from utils.resource_guard import get_resource_guard
+
+        deferred = get_resource_guard().defer_reason("installation_backup")
+        if deferred:
+            previous.update(
+                status="deferred",
+                blocker=(
+                    "DUMB resource protection deferred this scheduled backup: "
+                    + deferred["reason"]
+                )[:800],
+                error=None,
+                resource_pressure=deferred,
+                next_due_at=self.clock() + 300,
+            )
+            self._write(self._state("schedule.json"), previous)
+            return
         previous.update(last_attempt_at=self.clock())
         try:
             if self.has_blocking_job():

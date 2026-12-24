@@ -930,6 +930,18 @@ def _preinstall_enabled_services(process_handler, config_manager) -> dict[str, s
         process_handler.preinstall_failures = {}
         process_handler.preinstall_complete = True
         return {}
+    from utils.resource_guard import get_resource_guard
+
+    guard_status = get_resource_guard().status()
+    if guard_status["state"] in {"elevated", "critical"} and guard_status["source"] in {
+        "cgroup-v1",
+        "cgroup-v2",
+    }:
+        logger.warning(
+            "Pre-install is limiting new parallel workers to one during %s resource pressure from %s. Running setup work will continue.",
+            guard_status["state"],
+            guard_status["source"],
+        )
     logger.info("Pre-installing enabled services before startup.")
 
     def _run_preinstall(key: str, name: str) -> None:
@@ -1355,6 +1367,9 @@ def main():
         threading.Event().wait()
         return
 
+    from utils.resource_guard import get_resource_guard
+
+    get_resource_guard(config).start()
     process_handler.start_auto_restart_monitor()
     process_handler.set_startup_phase("initializing")
 

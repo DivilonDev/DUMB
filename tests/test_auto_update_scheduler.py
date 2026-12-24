@@ -465,6 +465,42 @@ class AutoUpdateSchedulerTests(unittest.TestCase):
         release.set()
         self.join(holder)
 
+    def test_resource_pressure_defers_new_scheduled_update_and_retries(self):
+        updater = self.updater()
+        updater._run_scheduled_update_if_due = Mock()
+        for operation in ("stop_process", "restart_process", "terminate_process"):
+            setattr(updater.process_handler, operation, Mock())
+        pressure = {
+            "state": "elevated",
+            "source": "cgroup-v2",
+            "reason": "memory PSI is high",
+        }
+        guard = Mock()
+        guard.defer_reason.side_effect = [pressure, None]
+        Update._next_check_at["Radarr"] = 1
+        callback = updater._run_scheduled_update_if_due
+        with patch("utils.resource_guard.get_resource_guard", return_value=guard):
+            self.assertFalse(
+                updater._dispatch_scheduled_update_if_due("Radarr", {}, "radarr", None)
+            )
+            deferred = updater._write_update_status.call_args.args[1]
+            self.assertEqual("deferred", deferred["status"])
+            self.assertEqual("resource_pressure", deferred["reason"])
+            self.assertEqual(1, deferred["next_check_at"])
+            self.assertFalse(self.threads)
+            self.assertEqual(1, Update._next_check_at["Radarr"])
+
+            self.assertTrue(
+                updater._dispatch_scheduled_update_if_due("Radarr", {}, "radarr", None)
+            )
+            self.join(self.threads[-1])
+
+        callback.assert_called_once()
+        self.assertFalse(Update._active_scheduled_work)
+        updater.process_handler.stop_process.assert_not_called()
+        updater.process_handler.restart_process.assert_not_called()
+        updater.process_handler.terminate_process.assert_not_called()
+
     def test_busy_updater_creates_no_operation_and_preserves_active_id(self):
         updater = self.updater()
         updater._active_install_operation = "existing-operation"

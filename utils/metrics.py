@@ -153,6 +153,10 @@ class MetricsCollector:
             )
             if metrics:
                 return metrics
+            # A failed cgroup sample must not be presented as host data with a
+            # cgroup label. The source remains explicit when cgroup collection
+            # succeeds but a specific subsystem has no usable controller.
+            effective_scope = "host"
         return self._collect_system_metrics_host(
             effective_scope, filesystems, net_io, network_interfaces
         )
@@ -175,6 +179,15 @@ class MetricsCollector:
 
         return {
             "scope": scope_label,
+            "data_sources": {
+                "cpu": "host",
+                "memory": "host",
+                "swap": "host",
+                "load_avg": "host",
+                "disk_io": "host",
+                "filesystem": "container_mounts",
+                "network": "network_namespace",
+            },
             "cpu_percent": psutil.cpu_percent(interval=None),
             "cpu_count": psutil.cpu_count(logical=True),
             "load_avg": list(load_avg) if load_avg else None,
@@ -238,10 +251,12 @@ class MetricsCollector:
             mem_total = mem.total
             mem_used = mem.used
             mem_percent = mem.percent
+            memory_source = "host"
         else:
             mem_total = mem_max
             mem_used = mem_current if mem_current is not None else 0
             mem_percent = (mem_used / mem_total * 100.0) if mem_total else None
+            memory_source = "cgroup-v2"
 
         filesystems = filesystems or self._collect_filesystem_metrics()
         disk_usage, inode_usage = self._primary_filesystem_aliases(filesystems)
@@ -256,7 +271,16 @@ class MetricsCollector:
             load_avg = None
 
         return {
-            "scope": scope_label,
+            "scope": "mixed" if memory_source == "host" else scope_label,
+            "data_sources": {
+                "cpu": "cgroup-v2",
+                "memory": memory_source,
+                "swap": "host",
+                "load_avg": "host",
+                "disk_io": "cgroup-v2",
+                "filesystem": "container_mounts",
+                "network": "network_namespace",
+            },
             "cpu_percent": cpu_percent,
             "cpu_count": cpu_limit,
             "load_avg": list(load_avg) if load_avg else None,

@@ -93,6 +93,11 @@ class PrometheusSystemMetricsTests(unittest.TestCase):
         self.assertNotIn('state="used"', output)
         self.assertNotIn('direction="sent"', output)
 
+    def test_exports_mixed_scope_label(self):
+        output = render_prometheus_system_metrics({"scope": "mixed"}).decode("utf-8")
+
+        self.assertIn('dumb_system_scope{scope="mixed"} 1.0', output)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -274,6 +274,11 @@ def run_parallel_preinstall(
         if max_workers is None
         else min(max(1, int(max_workers)), len(targets))
     )
+    from utils.resource_guard import get_resource_guard
+
+    worker_count = min(
+        worker_count, get_resource_guard().preinstall_worker_limit(worker_count)
+    )
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         futures = {
             executor.submit(install_target, key, name): name for key, name in targets
@@ -315,6 +320,11 @@ def run_grouped_preinstall(
         preinstall_worker_count(len(grouped))
         if max_workers is None
         else min(max(1, int(max_workers)), len(grouped))
+    )
+    from utils.resource_guard import get_resource_guard
+
+    worker_count = min(
+        worker_count, get_resource_guard().preinstall_worker_limit(worker_count)
     )
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         futures = {
