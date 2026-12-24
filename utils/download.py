@@ -344,9 +344,9 @@ class Downloader:
                 # architecture-specific names. Reject unsupported platforms.
                 m = platform.machine().lower()
                 architecture = {
-                    "x86_64": "linux_amd64",
-                    "amd64": "linux_amd64",
-                    "x64": "linux_amd64",
+                    "x86_64": "linux_x86_64",
+                    "amd64": "linux_x86_64",
+                    "x64": "linux_x86_64",
                     "aarch64": "linux_arm64",
                     "arm64": "linux_arm64",
                     "armv6l": "linux_arm",

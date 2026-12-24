@@ -117,7 +117,11 @@ class AutobrrServiceTests(unittest.TestCase):
 
     def test_platform_assets_are_pinned_to_official_checksums(self):
         self.assertEqual(
-            autobrr_asset_for_platform("x86_64"), AUTOBRR_RELEASE_ASSETS["amd64"]
+            autobrr_asset_for_platform("x86_64"),
+            {
+                **AUTOBRR_RELEASE_ASSETS["amd64"],
+                "asset_arch": "linux_x86_64",
+            },
         )
         self.assertEqual(
             autobrr_asset_for_platform("aarch64"), AUTOBRR_RELEASE_ASSETS["arm64"]
@@ -253,7 +257,7 @@ class AutobrrServiceTests(unittest.TestCase):
         updater.start_process.assert_called_once()
 
     def test_runtime_environment_discards_autobrr_secrets_and_forces_loopback(self):
-        secret = "private-autobrr-sentinel"
+        secret = "autobrr-test-secret"
         environment = build_autobrr_environment(
             {
                 "PATH": "/bin",
@@ -287,7 +291,7 @@ class AutobrrServiceTests(unittest.TestCase):
             compile(ast.Module(body=[function], type_ignores=[]), "process.py", "exec"),
             namespace,
         )
-        secret = "process-api-secret-sentinel"
+        secret = "api-test-secret"
         returned = namespace["_public_service_config"](
             "autobrr", {"enabled": True, "env": {"AUTOBRR__OIDC_CLIENT_SECRET": secret}}
         )

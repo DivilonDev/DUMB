@@ -10,7 +10,7 @@ from pathlib import Path
 AUTOBRR_RELEASE_VERSION = "v1.94.0"
 AUTOBRR_RELEASE_ASSETS = {
     "amd64": {
-        "asset_arch": "linux_amd64",
+        "asset_arch": "linux_x86_64",
         "sha256": "d261e8eaefac90ce074a49cc4063353415ca576f8fa4ad26336ae650de1df44d",
     },
     "arm64": {
