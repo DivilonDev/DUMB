@@ -2,6 +2,12 @@
 
 Thanks for contributing to DUMB.
 
+## Voting on feature requests
+
+Add a **thumbs-up reaction to the opening post** of an existing feature
+request. Reactions on comments and separate +1 replies do not count.
+Votes help maintainers prioritise work but do not guarantee a delivery date.
+
 ## Branch Model
 
 - `dev` is the default collaboration branch.
@@ -179,8 +185,21 @@ the default workflow.
   the squash message with a separate `Issue-ready: #123` line in the final
   trailer block, after a blank line. Check the actual merge message, not just
   the branch commits. Do not mark partial fixes or unrelated issues ready.
-  Successful dev image publication moves linked active work to review;
-  stable publication completes eligible review items.
+  For a completing owner PR put the same standalone trailer in the PR body
+  when ready for review. Active work then moves to In review. Refs alone
+  never marks a partial PR complete. After squash, the Merged to dev label
+  and project column mean the change is not yet available to test. Only a
+  successful dev image publication adds Available in dev image and sends
+  testing instructions. Both delivery stages use the native In review status;
+  stable publication links the release and completes eligible tested items.
+  For project-only retries use Issue delivery stages on dev: preview checks
+  the Status options, setup adds missing delivery stages, sync refreshes
+  columns from issue labels, and backfill recovers merges since dev-build.
+  None of these actions posts a testing announcement.
+  Non-owner dispatches never receive the project token; their board changes
+  can lag until the next six-hour sync. Before promoting a stable release,
+  confirm it includes the current issue updater. Avoid manual board edits
+  during setup; GitHub cannot atomically compare and replace options.
 - Add docs updates when behavior changes.
 
 ### Cross-project impact snapshot (10-PR trial)
@@ -207,8 +226,66 @@ any matching dmbdb or documentation changes.
 - Lightweight Python CI runs project metadata checks, Black, Ruff, syntax compilation, and unit tests on every PR targeting `dev` or `master` and on pushes touching backend code, tests, dependency metadata, or the CI workflow.
 - Release automation remains pinned to `master`.
 
+### Image announcements and diagnostics
+
+The image workflow announces each new stable release and successful development
+build to Discord. Use a conventional squash title and explicit `Refs #123` or
+`Issue-ready: #123` lines to link the relevant issues. The first announcement
+per channel links dashboard history; later ones compare the exact dashboard
+commits, not the current branch tip. The message links the build summary for
+dependency-only rebuilds.
+
+Delivery receipts live in `refs/notes/dumb-discord-dev` and
+`refs/notes/dumb-discord-master`. Each has one note anchored to the first
+publication, with the last confirmed `sent` receipt retained while a new batch
+is `pending`. A receipt identifies the backend, dashboard and both platform
+digests. An identical artifact is not replayed. A rebuild with changed
+artifacts is a new announcement, even in the same workflow run. Only
+explicit rate-limit refusals retry automatically. For uncertain delivery,
+check the run's confirmed part count and the actual channel **before** any
+retry. Reconcile missing parts manually and correct the receipt only after
+verification. A pending receipt blocks the entire channel, not just that
+commit. For confirmed delivery, copy `pending` to `sent` and set `pending` to
+`null` in that note. Never clear pending just to force another post.
+Development advances `dev-build` with the final receipt. Rerunning the
+announcement job with identical artifacts can repair a stale tag without
+replaying messages; the publisher refuses to move it backwards.
+
+For a temporary troubleshooting image, the repository owner can manually run
+**Build diagnostic image** from `dev` and choose the published `dev` or `latest`
+base. This creates a run-specific `dumb-diagnostics` package on GHCR. Share the
+exact image digest from its summary, not a floating tag. No DUMB release tags,
+issue transitions or announcements are triggered. Use a separate test stack
+and run `docker exec dumb-test dumb-snapshot --samples 6 --interval 5` to
+collect aggregate resource and startup data.
+
 ## Full Contributor Guide
 
 For full guidance, see:
 
 - <https://dumbarr.com/contributing>
+
+### Community and maintenance checks
+
+Open issues with the `enhancement` label in DUMB and dmbdb appear in
+[Community Requests](https://github.com/users/I-am-PUID-0/projects/7/views/7)
+when added to the project. New requests receive a voting hint once. The
+six-hourly **Community and maintenance** workflow counts thumbs-up reactions
+on the opening post and updates only the numeric Votes field on active items.
+The board's auto-add rules own membership. For this user-owned project, set
+the DUMB Actions secret `PROJECT_VOTES_TOKEN` to a dedicated expiring classic
+token with `project` scope. This scope is account-wide for projects; it is
+not the release credential. Without it the report still works, but no project
+fields are written. Manual runs default to read-only. On a missing item check
+the label, archive and board membership; never reset triage to fix a vote.
+
+The maintenance job monitors trusted default-branch scheduled checks and the
+manually run service regression. Two consecutive docs failures or one other
+failure in the last 48 hours open an owner-assigned tracking issue. A later
+failure refreshes its run link; recovery closes only the matching bot issue.
+Unavailable workflows are reported without changing issues. Review sensitive
+findings locally. Never paste logs or credentials into a public ticket.
+
+Run `node --test scripts/community.test.mjs scripts/issue-lifecycle.test.mjs`
+for the contracts. Run `node scripts/community.mjs votes` or
+`node scripts/community.mjs maintenance` for a read-only report.
