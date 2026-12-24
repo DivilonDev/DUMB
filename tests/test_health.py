@@ -8,6 +8,91 @@ from api.routers import health as health_router
 
 
 class HealthRouterTests(unittest.TestCase):
+    def test_concurrent_health_requests_share_only_the_in_flight_subprocess(self):
+        subprocess_started = threading.Event()
+        release_subprocess = threading.Event()
+        result = types.SimpleNamespace(returncode=0, stderr="")
+
+        def wait_for_release(*_args, **_kwargs):
+            subprocess_started.set()
+            release_subprocess.wait(timeout=2)
+            return result
+
+        async def verify_requests():
+            requests = [
+                asyncio.create_task(health_router.health_check()) for _ in range(8)
+            ]
+            await asyncio.to_thread(subprocess_started.wait, 1)
+            await asyncio.sleep(0.02)
+            release_subprocess.set()
+            responses = await asyncio.gather(*requests)
+            return responses
+
+        release_timer = threading.Timer(1, release_subprocess.set)
+        release_timer.start()
+        try:
+            with patch.object(
+                health_router.subprocess, "run", side_effect=wait_for_release
+            ) as run:
+                responses = asyncio.run(verify_requests())
+                self.assertEqual(responses, [{"status": "healthy"}] * 8)
+                asyncio.run(health_router.health_check())
+                self.assertEqual(run.call_count, 2)
+        finally:
+            release_subprocess.set()
+            release_timer.cancel()
+
+    def test_cancelling_one_health_waiter_does_not_cancel_shared_subprocess(self):
+        subprocess_started = threading.Event()
+        release_subprocess = threading.Event()
+        result = types.SimpleNamespace(returncode=0, stderr="")
+
+        def wait_for_release(*_args, **_kwargs):
+            subprocess_started.set()
+            release_subprocess.wait(timeout=2)
+            return result
+
+        async def verify_cancellation():
+            cancelled_waiter = asyncio.create_task(health_router.health_check())
+            await asyncio.to_thread(subprocess_started.wait, 1)
+            surviving_waiter = asyncio.create_task(health_router.health_check())
+            await asyncio.sleep(0.02)
+            cancelled_waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await cancelled_waiter
+            release_subprocess.set()
+            return await surviving_waiter
+
+        release_timer = threading.Timer(1, release_subprocess.set)
+        release_timer.start()
+        try:
+            with patch.object(
+                health_router.subprocess, "run", side_effect=wait_for_release
+            ) as run:
+                response = asyncio.run(verify_cancellation())
+            self.assertEqual(response, {"status": "healthy"})
+            run.assert_called_once()
+        finally:
+            release_subprocess.set()
+            release_timer.cancel()
+
+    def test_failed_health_check_does_not_poison_the_next_request(self):
+        result = types.SimpleNamespace(returncode=0, stderr="")
+
+        with patch.object(
+            health_router.subprocess,
+            "run",
+            side_effect=[RuntimeError("healthcheck failed"), result],
+        ) as run:
+            with self.assertRaises(health_router.HTTPException) as exc:
+                asyncio.run(health_router.health_check())
+            self.assertEqual(exc.exception.status_code, 500)
+
+            response = asyncio.run(health_router.health_check())
+
+        self.assertEqual(response, {"status": "healthy"})
+        self.assertEqual(run.call_count, 2)
+
     def test_health_returns_healthy_when_healthcheck_succeeds(self):
         result = types.SimpleNamespace(returncode=0, stderr="")
 
