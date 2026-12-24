@@ -13,6 +13,7 @@ import threading
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
@@ -37,6 +38,13 @@ from utils.jellyplex_watched_installer import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _route_request(*, updates, persist):
+    return SimpleNamespace(
+        process_name="JellyPlex-Watched", updates=updates, persist=persist
+    )
+
 
 try:
     from api.routers import config as config_router
@@ -138,6 +146,21 @@ class _RouteUpdater:
             return None, "fixture restart failure"
         self.process_handler.process = _RouteProcess()
         return self.process_handler.process, None
+
+
+@contextmanager
+def _config_route_patches(manager):
+    with (
+        patch.object(config_router, "CONFIG_MANAGER", manager),
+        patch.object(config_router, "record_config_change"),
+        patch.object(
+            config_router, "infinidysk_namespace_migration_active", return_value=False
+        ),
+        patch.object(
+            config_router, "infinidysk_postgres_migration_active", return_value=False
+        ),
+    ):
+        yield
 
 
 class JellyPlexWatchedServiceTests(unittest.TestCase):
@@ -282,16 +305,9 @@ class JellyPlexWatchedServiceTests(unittest.TestCase):
         )
         handler = _RouteProcessHandler()
         updater = _RouteUpdater(manager, handler)
-        request = config_router.ConfigUpdateRequest(
-            process_name="JellyPlex-Watched",
-            updates={"write_sync_enabled": False},
-            persist=True,
-        )
+        request = _route_request(updates={"write_sync_enabled": False}, persist=True)
 
-        with (
-            patch.object(config_router, "CONFIG_MANAGER", manager),
-            patch.object(config_router, "record_config_change"),
-        ):
+        with _config_route_patches(manager):
             result = asyncio.run(
                 config_router.update_config(
                     request,
@@ -318,17 +334,9 @@ class JellyPlexWatchedServiceTests(unittest.TestCase):
         )
         handler = _RouteProcessHandler()
         updater = _RouteUpdater(manager, handler)
-        request = config_router.ConfigUpdateRequest(
-            process_name="JellyPlex-Watched",
-            updates={"write_sync_enabled": False},
-            persist=False,
-        )
+        request = _route_request(updates={"write_sync_enabled": False}, persist=False)
 
-        with (
-            patch.object(config_router, "CONFIG_MANAGER", manager),
-            patch.object(config_router, "record_config_change"),
-            self.assertRaises(HTTPException) as raised,
-        ):
+        with _config_route_patches(manager), self.assertRaises(HTTPException) as raised:
             asyncio.run(
                 config_router.update_config(
                     request,
@@ -354,16 +362,11 @@ class JellyPlexWatchedServiceTests(unittest.TestCase):
         handler = _RouteProcessHandler()
         old_process = handler.process
         updater = _RouteUpdater(manager, handler)
-        request = config_router.ConfigUpdateRequest(
-            process_name="JellyPlex-Watched",
-            updates={"enabled": False, "write_sync_enabled": False},
-            persist=True,
+        request = _route_request(
+            updates={"enabled": False, "write_sync_enabled": False}, persist=True
         )
 
-        with (
-            patch.object(config_router, "CONFIG_MANAGER", manager),
-            patch.object(config_router, "record_config_change"),
-        ):
+        with _config_route_patches(manager):
             result = asyncio.run(
                 config_router.update_config(
                     request,
@@ -392,17 +395,9 @@ class JellyPlexWatchedServiceTests(unittest.TestCase):
         handler = _RouteProcessHandler()
         old_process = handler.process
         updater = _RouteUpdater(manager, handler, fail=True)
-        request = config_router.ConfigUpdateRequest(
-            process_name="JellyPlex-Watched",
-            updates={"write_sync_enabled": True},
-            persist=True,
-        )
+        request = _route_request(updates={"write_sync_enabled": True}, persist=True)
 
-        with (
-            patch.object(config_router, "CONFIG_MANAGER", manager),
-            patch.object(config_router, "record_config_change"),
-            self.assertRaises(HTTPException) as raised,
-        ):
+        with _config_route_patches(manager), self.assertRaises(HTTPException) as raised:
             asyncio.run(
                 config_router.update_config(
                     request,
@@ -430,17 +425,9 @@ class JellyPlexWatchedServiceTests(unittest.TestCase):
         handler = _RouteProcessHandler(stop_result=(False, "fixture stop refusal"))
         old_process = handler.process
         updater = _RouteUpdater(manager, handler)
-        request = config_router.ConfigUpdateRequest(
-            process_name="JellyPlex-Watched",
-            updates={"write_sync_enabled": False},
-            persist=True,
-        )
+        request = _route_request(updates={"write_sync_enabled": False}, persist=True)
 
-        with (
-            patch.object(config_router, "CONFIG_MANAGER", manager),
-            patch.object(config_router, "record_config_change"),
-            self.assertRaises(HTTPException) as raised,
-        ):
+        with _config_route_patches(manager), self.assertRaises(HTTPException) as raised:
             asyncio.run(
                 config_router.update_config(
                     request,
