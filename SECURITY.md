@@ -29,6 +29,18 @@ If private reporting is unavailable, contact a maintainer directly and share det
 
 This policy covers the DUMB backend codebase and repository workflows. Related projects (like `dmbdb`) may have separate policies.
 
+## Local password hashes
+
+New and changed DUMB local account passwords use Argon2id. Existing bcrypt
+hashes in `users.json` remain valid and continue to use bcrypt's historical
+72-byte input limit. DUMB does not silently upgrade these hashes after login:
+an old bcrypt hash cannot distinguish the original password from a different
+password with the same first 72 UTF-8 bytes. An authenticated user can replace
+their password through `POST /api/auth/password`, which asks for the current
+password again and stores the new password as Argon2id. Password hashes created
+for managed Authelia users remain bcrypt because Authelia's user database
+expects that format.
+
 ## External Arr connection storage
 
 External Arr API keys are retained in the controller's private

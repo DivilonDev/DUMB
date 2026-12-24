@@ -6,7 +6,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
-from utils.auth import create_token_pair, decode_token, TokenResponse
+from utils.auth import (
+    MAX_PASSWORD_BYTES,
+    TokenResponse,
+    create_token_pair,
+    decode_token,
+    password_byte_length,
+)
 from utils.auth_config import AuthConfigManager
 from utils.dependencies import get_logger, get_optional_current_user
 from utils.oidc import OIDCError, OIDC_FLOWS, resolved_endpoints
@@ -21,7 +27,7 @@ class LoginRequest(BaseModel):
     """Login request body"""
 
     username: str
-    password: str
+    password: str = Field(max_length=4096)
 
 
 class RefreshRequest(BaseModel):
@@ -53,14 +59,21 @@ class InitialSetupRequest(BaseModel):
     """Initial setup request for creating first user"""
 
     username: str
-    password: str
+    password: str = Field(max_length=4096)
 
 
 class UserCreateRequest(BaseModel):
     """User creation request"""
 
     username: str
-    password: str
+    password: str = Field(max_length=4096)
+
+
+class PasswordChangeRequest(BaseModel):
+    """Credentials for an authenticated user's local password change."""
+
+    current_password: str = Field(max_length=4096)
+    new_password: str = Field(max_length=4096)
 
 
 class UserUpdateRequest(BaseModel):
@@ -111,6 +124,26 @@ class OIDCProviderRequest(BaseModel):
 
 class OIDCExchangeRequest(BaseModel):
     code: str
+
+
+def _validate_new_password(password: str) -> None:
+    if len(password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be at least 8 characters long",
+        )
+    try:
+        byte_length = password_byte_length(password)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must contain valid Unicode text",
+        ) from exc
+    if byte_length > MAX_PASSWORD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Password cannot exceed {MAX_PASSWORD_BYTES} UTF-8 bytes",
+        )
 
 
 def _redact_oidc(config: dict[str, Any]) -> dict[str, Any]:
@@ -242,6 +275,44 @@ def login(request: LoginRequest, logger=Depends(get_logger)):
 
     logger.info(f"User {request.username} logged in successfully")
     return create_token_pair(request.username)
+
+
+@auth_router.post("/password")
+def change_password(
+    request: PasswordChangeRequest,
+    current_user: str = Depends(get_optional_current_user),
+    logger=Depends(get_logger),
+):
+    """Change the authenticated user's local password after reauthentication."""
+    if not AUTH_CONFIG.is_auth_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication is not enabled",
+        )
+    if not current_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+    if not AUTH_CONFIG.local_login_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Local password changes are disabled",
+        )
+    if not AUTH_CONFIG.authenticate_user(current_user, request.current_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Current password is incorrect",
+        )
+
+    _validate_new_password(request.new_password)
+    if not AUTH_CONFIG.update_user_password(current_user, request.new_password):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    logger.info("Local password changed for the authenticated user")
+    return {"message": "Password updated successfully"}
 
 
 @auth_router.post("/refresh", response_model=TokenResponse)
@@ -551,17 +622,7 @@ def initial_setup(request: InitialSetupRequest, logger=Depends(get_logger)):
             detail="Username must be at least 3 characters long",
         )
 
-    if len(request.password) < 8:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must be at least 8 characters long",
-        )
-
-    if len(request.password) > 72:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password cannot be longer than 72 characters",
-        )
+    _validate_new_password(request.password)
 
     # Create the first user
     success = AUTH_CONFIG.add_user(request.username, request.password, disabled=False)
@@ -653,17 +714,7 @@ def create_user(
             detail="Username must be at least 3 characters long",
         )
 
-    if len(request.password) < 8:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must be at least 8 characters long",
-        )
-
-    if len(request.password) > 72:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password cannot be longer than 72 characters",
-        )
+    _validate_new_password(request.password)
 
     # Check if user already exists
     if AUTH_CONFIG.get_user(request.username):

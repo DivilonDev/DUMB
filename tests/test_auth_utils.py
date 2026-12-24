@@ -68,15 +68,63 @@ class AuthUtilityTests(unittest.TestCase):
     def test_password_hash_verifies_correct_password_only(self):
         hashed = auth.get_password_hash("correct horse battery staple")
 
+        self.assertTrue(hashed.startswith("$argon2id$"))
         self.assertTrue(auth.verify_password("correct horse battery staple", hashed))
         self.assertFalse(auth.verify_password("wrong horse battery staple", hashed))
 
-    def test_password_hash_and_verify_apply_bcrypt_72_byte_limit(self):
-        password = "a" * 72 + "first suffix"
-        same_bcrypt_input = "a" * 72 + "second suffix"
+    def test_argon2id_distinguishes_unicode_passwords_longer_than_bcrypt_limit(self):
+        password = "é" * 40
+        different_password = "é" * 36 + "different suffix"
         hashed = auth.get_password_hash(password)
 
-        self.assertTrue(auth.verify_password(same_bcrypt_input, hashed))
+        self.assertTrue(auth.verify_password(password, hashed))
+        self.assertFalse(auth.verify_password(different_password, hashed))
+
+    def test_password_hash_rejects_input_over_the_safety_limit(self):
+        with self.assertRaisesRegex(ValueError, "4096 UTF-8 bytes"):
+            auth.get_password_hash("é" * 2049)
+
+    def test_legacy_bcrypt_hash_keeps_historical_verification_behavior(self):
+        import bcrypt
+
+        prefix = b"a" * 72
+        hashed = bcrypt.hashpw(prefix, bcrypt.gensalt()).decode("ascii")
+
+        self.assertTrue(auth.verify_password("a" * 72 + "first suffix", hashed))
+        self.assertTrue(auth.verify_password("a" * 72 + "other suffix", hashed))
+        self.assertFalse(auth.verify_password("a" * 71 + "b", hashed))
+
+    def test_argon2id_rejects_unexpected_parameters_before_verification(self):
+        hashed = auth.get_password_hash("safe test password")
+        unexpected_cost = hashed.replace("m=19456,t=2,p=1", "m=65536,t=2,p=1")
+
+        self.assertFalse(auth.verify_password("safe test password", unexpected_cost))
+
+    def test_argon2id_accepts_a_bounded_stronger_parameter_set(self):
+        from argon2 import PasswordHasher
+        from argon2.low_level import Type
+
+        stronger_hasher = PasswordHasher(
+            time_cost=3,
+            memory_cost=32_768,
+            parallelism=1,
+            hash_len=32,
+            salt_len=16,
+            type=Type.ID,
+        )
+        hashed = stronger_hasher.hash("safe test password")
+
+        self.assertTrue(auth.verify_password("safe test password", hashed))
+
+    def test_application_bcrypt_hash_helper_enforces_bcrypt_limit(self):
+        import bcrypt
+
+        hashed = auth.get_bcrypt_password_hash("authelia password")
+
+        self.assertTrue(hashed.startswith("$2b$"))
+        self.assertTrue(bcrypt.checkpw(b"authelia password", hashed.encode("ascii")))
+        with self.assertRaisesRegex(ValueError, "72 UTF-8 bytes"):
+            auth.get_bcrypt_password_hash("é" * 37)
 
 
 if __name__ == "__main__":
