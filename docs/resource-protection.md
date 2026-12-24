@@ -55,11 +55,81 @@ Settings live under **dumb.resource_protection** in DUMB's configuration:
   true.
 
 Set **enabled** to false to disable automatic deferrals and pre-install
-concurrency reduction. The backend currently reports deferral in existing
-update and backup status records. A dedicated API response for live guard state,
-sample provenance, and current thresholds, plus the corresponding frontend
-status and configuration controls, remains a follow-up. The current thresholds
-and enable switches are available through DUMB's existing configuration.
+concurrency reduction. The current thresholds and enable switches are available
+through DUMB's existing configuration. The backend also exposes a read-only
+snapshot at **GET `/metrics/resource-protection`** for the interface to display
+the guard state, sample provenance, reason, eligible protections, policy, and
+thresholds. It returns the most recent background sample; reading it does not
+trigger a new sample or change configuration. When DUMB authentication is
+enabled, this endpoint follows the same dashboard authentication rules as other
+metrics routes.
+
+The response separates detected pressure from action eligibility. Host metrics
+may report pressure while `automation_eligible` and every `eligible_actions`
+entry remain false because only reliable cgroup v1/v2 samples can defer
+container work. `eligible_actions` means that the guard would apply that
+protection to newly admitted work; it does not mean a job is currently deferred.
+The legacy `defer_new_scheduled_work` field retains its broad
+pressure/enabled/cgroup meaning and also does not prove that a job is currently
+deferred. Use `eligible_actions` plus the existing update or backup status
+record to see policy eligibility and per-job deferral. The `policy` object
+describes configured controls, while `thresholds` reports the values used to
+interpret the sample.
+
+Example response shape:
+
+```json
+{
+  "enabled": true,
+  "state": "elevated",
+  "source": "cgroup-v2",
+  "reason": "memory 87.0% >= 85.0%",
+  "defer_new_scheduled_work": true,
+  "pressure_active": true,
+  "automation_eligible": true,
+  "eligible_actions": {
+    "defer_scheduled_updates": true,
+    "defer_scheduled_backups": true,
+    "limit_preinstall_parallelism": true
+  },
+  "policy": {
+    "enabled": true,
+    "sample_interval_sec": 5,
+    "enter_samples": 3,
+    "recovery_seconds": 120,
+    "defer_scheduled_updates": true,
+    "defer_scheduled_backups": true,
+    "limit_preinstall_parallelism": true
+  },
+  "thresholds": {
+    "warning_memory_percent": 85,
+    "critical_memory_percent": 92,
+    "memory_psi_some_avg10_percent": 5,
+    "memory_psi_full_avg10_percent": 5,
+    "cpu_psi_some_avg10_percent": 15,
+    "io_psi_some_avg10_percent": 20,
+    "swap_percent_while_memory_pressure": 80,
+    "cpu_throttled_percent": 50
+  },
+  "sample": {
+    "source": "cgroup-v2",
+    "observed_at": 1730000000.0,
+    "memory_percent": 87.0,
+    "memory_available_bytes": 1300000000,
+    "memory_limit_bytes": 10000000000,
+    "swap_used_bytes": 0,
+    "swap_percent": 0.0,
+    "cpu_percent": 31.0,
+    "psi": {},
+    "event_deltas": {},
+    "cpu_throttled_percent": 0.0
+  }
+}
+```
+
+The endpoint reports state and policy only. It does not expose host paths,
+change settings, or stop/restart work. Frontend status and configuration
+controls still need to consume this response.
 
 ## Limits
 

@@ -38,6 +38,40 @@ class MetricsRouterConcurrencyTests(unittest.TestCase):
         self.assertTrue(responsive)
         self.assertEqual(response, payload)
 
+    def test_resource_protection_snapshot_does_not_block_the_event_loop(self):
+        release_snapshot = threading.Event()
+        payload = {
+            "state": "elevated",
+            "source": "cgroup-v2",
+            "eligible_actions": {"defer_scheduled_updates": True},
+        }
+
+        class Guard:
+            def status(self):
+                release_snapshot.wait()
+                return payload
+
+        async def verify_responsiveness():
+            request = asyncio.create_task(
+                metrics_router.get_resource_protection_status(Guard(), None)
+            )
+            heartbeat = asyncio.create_task(asyncio.sleep(0.02))
+            await heartbeat
+            responsive = not release_snapshot.is_set()
+            release_snapshot.set()
+            return responsive, await request
+
+        release_timer = threading.Timer(5, release_snapshot.set)
+        release_timer.start()
+        try:
+            responsive, response = asyncio.run(verify_responsiveness())
+        finally:
+            release_snapshot.set()
+            release_timer.cancel()
+
+        self.assertTrue(responsive)
+        self.assertEqual(response, payload)
+
     def test_database_health_collection_does_not_block_the_event_loop(self):
         release_snapshot = threading.Event()
         payload = {"services": [{"name": "postgres", "healthy": True}]}

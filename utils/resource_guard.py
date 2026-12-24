@@ -525,17 +525,71 @@ class ResourceGuard:
     def status(self):
         with self._lock:
             settings = self._settings()
+            pressure_active = self._state in {"elevated", "critical"}
+            enabled = bool(settings.get("enabled", True))
+            automation_eligible = bool(
+                enabled
+                and pressure_active
+                and self._sample.source in {"cgroup-v1", "cgroup-v2"}
+            )
+            controls = {
+                name: bool(settings.get(name, True))
+                for name in (
+                    "defer_scheduled_updates",
+                    "defer_scheduled_backups",
+                    "limit_preinstall_parallelism",
+                )
+            }
+            active_actions = {
+                "defer_scheduled_updates": bool(
+                    automation_eligible and controls["defer_scheduled_updates"]
+                ),
+                "defer_scheduled_backups": bool(
+                    automation_eligible and controls["defer_scheduled_backups"]
+                ),
+                "limit_preinstall_parallelism": bool(
+                    automation_eligible and controls["limit_preinstall_parallelism"]
+                ),
+            }
             return {
-                "enabled": bool(settings.get("enabled", True)),
+                "enabled": enabled,
                 "state": self._state,
                 "source": self._sample.source,
                 "reason": self._reason,
                 "sample": asdict(self._sample),
                 "defer_new_scheduled_work": bool(
-                    settings.get("enabled", True)
-                    and self._state in {"elevated", "critical"}
+                    enabled
+                    and pressure_active
                     and self._sample.source in {"cgroup-v1", "cgroup-v2"}
                 ),
+                "pressure_active": pressure_active,
+                "automation_eligible": automation_eligible,
+                "eligible_actions": active_actions,
+                "policy": {
+                    "enabled": enabled,
+                    "sample_interval_sec": settings.get("sample_interval_sec", 5),
+                    "enter_samples": settings.get("enter_samples", 3),
+                    "recovery_seconds": settings.get("recovery_seconds", 120),
+                    "defer_scheduled_updates": controls["defer_scheduled_updates"],
+                    "defer_scheduled_backups": controls["defer_scheduled_backups"],
+                    "limit_preinstall_parallelism": controls[
+                        "limit_preinstall_parallelism"
+                    ],
+                },
+                "thresholds": {
+                    "warning_memory_percent": settings.get(
+                        "warning_memory_percent", 85
+                    ),
+                    "critical_memory_percent": settings.get(
+                        "critical_memory_percent", 92
+                    ),
+                    "memory_psi_some_avg10_percent": 5,
+                    "memory_psi_full_avg10_percent": 5,
+                    "cpu_psi_some_avg10_percent": 15,
+                    "io_psi_some_avg10_percent": 20,
+                    "swap_percent_while_memory_pressure": 80,
+                    "cpu_throttled_percent": 50,
+                },
             }
 
     def defer_reason(self, work_kind):

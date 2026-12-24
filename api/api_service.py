@@ -178,6 +178,7 @@ def create_app() -> FastAPI:
             "/process/capabilities",
             "/process/processes",
             "/process/startup-status",
+            "/metrics/resource-protection",
             "/openapi.json",
             "/scalar",
         }
