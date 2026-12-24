@@ -430,6 +430,34 @@ class FrontendStartupTests(unittest.TestCase):
         self.assertEqual(failures, {})
         worker_count.assert_called_once_with(10)
 
+    def test_pressure_limits_new_preinstall_workers_without_skipping_tasks(self):
+        from concurrent.futures import ThreadPoolExecutor as RealThreadPoolExecutor
+
+        targets = [(f"service-{index}", f"Service {index}") for index in range(4)]
+        attempted = []
+        worker_counts = []
+        guard = Mock()
+        guard.preinstall_worker_limit.return_value = 1
+
+        class RecordingExecutor(RealThreadPoolExecutor):
+            def __init__(self, max_workers=None, *args, **kwargs):
+                worker_counts.append(max_workers)
+                super().__init__(max_workers=max_workers, *args, **kwargs)
+
+        with (
+            patch.object(startup, "preinstall_worker_count", return_value=4),
+            patch("utils.resource_guard.get_resource_guard", return_value=guard),
+            patch.object(startup, "ThreadPoolExecutor", RecordingExecutor),
+        ):
+            failures = run_grouped_preinstall(
+                targets, lambda _key, name: attempted.append(name)
+            )
+
+        self.assertEqual(failures, {})
+        self.assertCountEqual(attempted, [name for _key, name in targets])
+        self.assertEqual(worker_counts, [1])
+        guard.preinstall_worker_limit.assert_called_once_with(4)
+
     def test_pre_mutation_namespace_recovery_skips_runtime_preinstall(self):
         attempted = []
         with patch(

@@ -319,7 +319,11 @@ class MetricsCollectorHelperTests(unittest.TestCase):
                 create=True,
             ),
             patch("utils.metrics.psutil.boot_time", return_value=1.0, create=True),
-            patch("utils.metrics.os.getloadavg", return_value=(0.0, 0.0, 0.0)),
+            patch(
+                "utils.metrics.os.getloadavg",
+                return_value=(0.0, 0.0, 0.0),
+                create=True,
+            ),
         ):
             first_worker.start()
             overlapped_sample_read = False
@@ -340,6 +344,69 @@ class MetricsCollectorHelperTests(unittest.TestCase):
         self.assertTrue(second_sample_read.is_set())
         self.assertEqual(errors, [])
         self.assertEqual(self.collector._cgroup_last_cpu_usage, 2_000_000)
+
+    def test_failed_cgroup_sample_falls_back_with_host_scope(self):
+        config_manager = types.SimpleNamespace(
+            get=lambda *_args: {"metrics": {"system_scope": "cgroup"}}
+        )
+        with (
+            patch("utils.config_loader.CONFIG_MANAGER", config_manager),
+            patch.object(
+                self.collector, "_collect_filesystem_metrics", return_value=[]
+            ),
+            patch.object(
+                self.collector, "_collect_network_metrics", return_value=({}, [])
+            ),
+            patch.object(self.collector, "_cgroup_available", return_value=True),
+            patch.object(
+                self.collector, "_collect_system_metrics_cgroup", return_value=None
+            ),
+            patch.object(
+                self.collector,
+                "_collect_system_metrics_host",
+                return_value={"scope": "host"},
+            ) as host,
+        ):
+            result = self.collector._collect_system_metrics()
+
+        self.assertEqual(result["scope"], "host")
+        host.assert_called_once()
+        self.assertEqual(host.call_args.args[0], "host")
+
+    def test_mixed_cgroup_sample_labels_host_memory_provenance(self):
+        with (
+            patch.object(self.collector, "_sample_cgroup_cpu", return_value=(2, 12.5)),
+            patch.object(
+                self.collector, "_read_cgroup_memory", return_value=(500, None)
+            ),
+            patch.object(self.collector, "_read_cgroup_io", return_value={}),
+            patch.object(
+                self.collector, "_primary_filesystem_aliases", return_value=(None, None)
+            ),
+            patch(
+                "utils.metrics.psutil.virtual_memory",
+                return_value=types.SimpleNamespace(total=1000, used=500, percent=50.0),
+                create=True,
+            ),
+            patch(
+                "utils.metrics.psutil.swap_memory",
+                return_value=types.SimpleNamespace(total=0, used=0, percent=0.0),
+                create=True,
+            ),
+            patch("utils.metrics.psutil.boot_time", return_value=1.0, create=True),
+            patch(
+                "utils.metrics.os.getloadavg",
+                return_value=(0.0, 0.0, 0.0),
+                create=True,
+            ),
+        ):
+            result = self.collector._collect_system_metrics_cgroup(
+                "cgroup", filesystems=[{}], net_io={}, network_interfaces=[]
+            )
+
+        self.assertEqual(result["scope"], "mixed")
+        self.assertEqual(result["data_sources"]["cpu"], "cgroup-v2")
+        self.assertEqual(result["data_sources"]["memory"], "host")
 
     def test_read_cgroup_key_values_ignores_malformed_and_non_integer_lines(self):
         def fake_open(path, mode="r", *args, **kwargs):

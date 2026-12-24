@@ -189,6 +189,17 @@
         "interval_sec": 300
       }
     },
+    "resource_protection": {
+      "enabled": true,
+      "sample_interval_sec": 5,
+      "enter_samples": 3,
+      "recovery_seconds": 120,
+      "warning_memory_percent": 85,
+      "critical_memory_percent": 92,
+      "defer_scheduled_updates": true,
+      "defer_scheduled_backups": true,
+      "limit_preinstall_parallelism": true
+    },
     "notifications": {
       "enabled": false,
       "monitor_interval_sec": 30,

@@ -964,6 +964,70 @@
             "plex_status"
           ]
         },
+        "resource_protection": {
+          "type": "object",
+          "description": "Reduce new scheduled and pre-install work when DUMB can verify sustained resource pressure. It never stops a running service or job.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": true
+            },
+            "sample_interval_sec": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 60,
+              "default": 5
+            },
+            "enter_samples": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 12,
+              "default": 3
+            },
+            "recovery_seconds": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 900,
+              "default": 120
+            },
+            "warning_memory_percent": {
+              "type": "number",
+              "minimum": 50,
+              "maximum": 98,
+              "default": 85
+            },
+            "critical_memory_percent": {
+              "type": "number",
+              "minimum": 70,
+              "maximum": 99,
+              "default": 92
+            },
+            "defer_scheduled_updates": {
+              "type": "boolean",
+              "default": true
+            },
+            "defer_scheduled_backups": {
+              "type": "boolean",
+              "default": true
+            },
+            "limit_preinstall_parallelism": {
+              "type": "boolean",
+              "default": true
+            }
+          },
+          "required": [
+            "enabled",
+            "sample_interval_sec",
+            "enter_samples",
+            "recovery_seconds",
+            "warning_memory_percent",
+            "critical_memory_percent",
+            "defer_scheduled_updates",
+            "defer_scheduled_backups",
+            "limit_preinstall_parallelism"
+          ],
+          "additionalProperties": false
+        },
         "notifications": {
           "type": "object",
           "properties": {
@@ -1221,6 +1285,7 @@
         "api_service",
         "frontend",
         "metrics",
+        "resource_protection",
         "notifications",
         "external_downloaders"
       ]

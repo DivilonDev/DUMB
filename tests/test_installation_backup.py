@@ -1197,6 +1197,51 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(start.call_count, 1)
         self.assertEqual(self.handler.events, [])
 
+    def test_resource_pressure_defers_scheduled_backup_before_worker_or_preview(self):
+        now = [1000.0]
+        self.manager.clock = lambda: now[0]
+        self.config.config["installation_backup"] = {
+            "enabled": True,
+            "destination_id": "fixture",
+            "interval_hours": 1,
+            "keep_last": 1,
+        }
+        self.config.save_config()
+        self.manager.tick()
+        now[0] = 4600
+        guard = type(
+            "Guard",
+            (),
+            {
+                "defer_reason": lambda _self, _kind: {
+                    "state": "critical",
+                    "source": "cgroup-v2",
+                    "reason": "memory pressure",
+                }
+            },
+        )()
+        with (
+            patch("utils.resource_guard.get_resource_guard", return_value=guard),
+            patch.object(
+                self.manager,
+                "_start_direct_backup",
+                side_effect=AssertionError("A pressured backup must not start"),
+            ) as start,
+            patch.object(
+                self.manager,
+                "_backup_plan",
+                side_effect=AssertionError("Pressure must be checked before preview"),
+            ),
+        ):
+            self.manager.tick()
+
+        runtime = self.manager.status()["schedule_runtime"]
+        self.assertEqual(runtime["status"], "deferred")
+        self.assertIn("resource protection", runtime["blocker"].lower())
+        self.assertEqual(runtime["next_due_at"], 4900)
+        start.assert_not_called()
+        self.assertEqual(self.handler.events, [])
+
     def test_scheduled_retention_keeps_manual_and_other_producers(self):
         self.config.config["installation_backup"] = {
             "enabled": True,

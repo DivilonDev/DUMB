@@ -292,6 +292,24 @@ class Update:
         try:
             if installation_backup_blocker():
                 return False
+            from utils.resource_guard import get_resource_guard
+
+            deferred = get_resource_guard().defer_reason(kind)
+            if deferred:
+                payload = self._scheduled_work_payload(
+                    kind,
+                    process_name,
+                    "deferred",
+                    reason="resource_pressure",
+                    message=(
+                        f"Scheduled {kind} for {process_name} is deferred while "
+                        f"{deferred['state']} resource pressure is measured from "
+                        f"{deferred['source']}. It will retry automatically."
+                    ),
+                    resource_pressure=deferred,
+                )
+                self._publish_scheduled_work_status(kind, process_name, payload)
+                return False
             return self._dispatch_scheduled_work_admitted(
                 kind, process_name, callback, *args
             )

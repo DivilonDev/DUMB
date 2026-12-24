@@ -67,7 +67,7 @@ def render_prometheus_system_metrics(system):
     net_io = system.get("net_io") or {}
 
     scope = system.get("scope")
-    if isinstance(scope, str) and scope in {"host", "cgroup"}:
+    if isinstance(scope, str) and scope in {"host", "cgroup", "mixed"}:
         _set_labeled_gauge(
             collector,
             "dumb_system_scope",
