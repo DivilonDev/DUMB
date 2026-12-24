@@ -76,6 +76,18 @@ record to see policy eligibility and per-job deferral. The `policy` object
 describes configured controls, while `thresholds` reports the values used to
 interpret the sample.
 
+The token-authenticated **GET `/metrics/prometheus`** scrape also exports the
+cached guard summary as `dumb_resource_protection_state{state=...}`,
+`dumb_resource_protection_automation_eligible`, and
+`dumb_resource_protection_action_eligible{action=...}`. State labels are
+`normal`, `elevated`, `critical`, and `unknown`; action labels are
+`defer_scheduled_updates`, `defer_scheduled_backups`, and
+`limit_preinstall_parallelism`. Labels come from fixed allowlists; the scrape
+does not export the guard's reason, sample details, paths, or service names.
+These gauges describe current policy eligibility for new work, not whether a
+particular job was actually deferred. Reading them uses the existing cached
+status and does not trigger a new resource sample.
+
 Example response shape:
 
 ```json

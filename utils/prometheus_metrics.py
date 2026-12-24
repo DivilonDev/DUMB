@@ -6,6 +6,13 @@ from math import isfinite
 from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 
+_RESOURCE_GUARD_STATES = ("normal", "elevated", "critical", "unknown")
+_RESOURCE_GUARD_ACTIONS = (
+    "defer_scheduled_updates",
+    "defer_scheduled_backups",
+    "limit_preinstall_parallelism",
+)
+
 
 def _number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -54,8 +61,8 @@ def _set_counter(collector, name, description, values):
     collector.add(metric)
 
 
-def render_prometheus_system_metrics(system):
-    """Render aggregate host/container metrics without sensitive labels or details."""
+def render_prometheus_system_metrics(system, resource_protection=None):
+    """Render safe aggregate metrics without sensitive labels or details."""
     registry = CollectorRegistry(auto_describe=True)
     collector = _SnapshotMetricCollector()
     system = system if isinstance(system, dict) else {}
@@ -187,6 +194,38 @@ def render_prometheus_system_metrics(system):
         "dumb_system_network_drops",
         "Cumulative aggregate network drops by direction.",
         {"in": net_io.get("drops_in"), "out": net_io.get("drops_out")},
+    )
+
+    resource_protection = (
+        resource_protection if isinstance(resource_protection, dict) else {}
+    )
+    state = resource_protection.get("state")
+    if not isinstance(state, str) or state not in _RESOURCE_GUARD_STATES[:-1]:
+        state = "unknown"
+    _set_labeled_gauge(
+        collector,
+        "dumb_resource_protection_state",
+        "Current DUMB resource protection state; exactly one state is one.",
+        "state",
+        {state: 1},
+    )
+    _set_gauge(
+        collector,
+        "dumb_resource_protection_automation_eligible",
+        "Whether configured resource protections are eligible for new work.",
+        int(resource_protection.get("automation_eligible") is True),
+    )
+    eligible_actions = resource_protection.get("eligible_actions")
+    eligible_actions = eligible_actions if isinstance(eligible_actions, dict) else {}
+    _set_labeled_gauge(
+        collector,
+        "dumb_resource_protection_action_eligible",
+        "Whether a configured resource protection is eligible for new work.",
+        "action",
+        {
+            action: int(eligible_actions.get(action) is True)
+            for action in _RESOURCE_GUARD_ACTIONS
+        },
     )
 
     now = time.time()

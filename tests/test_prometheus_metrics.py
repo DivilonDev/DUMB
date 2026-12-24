@@ -98,6 +98,58 @@ class PrometheusSystemMetricsTests(unittest.TestCase):
 
         self.assertIn('dumb_system_scope{scope="mixed"} 1.0', output)
 
+    def test_exports_resource_protection_state_and_actions_without_details(self):
+        output = render_prometheus_system_metrics(
+            {},
+            {
+                "state": "critical",
+                "automation_eligible": True,
+                "eligible_actions": {
+                    "defer_scheduled_updates": True,
+                    "defer_scheduled_backups": False,
+                    "limit_preinstall_parallelism": True,
+                },
+                "reason": "private pressure detail",
+                "sample": {"cgroup_path": "/private/cgroup"},
+            },
+        ).decode("utf-8")
+
+        self.assertIn('dumb_resource_protection_state{state="critical"} 1.0', output)
+        self.assertIn("dumb_resource_protection_automation_eligible 1.0", output)
+        self.assertIn(
+            'dumb_resource_protection_action_eligible{action="defer_scheduled_updates"} 1.0',
+            output,
+        )
+        self.assertIn(
+            'dumb_resource_protection_action_eligible{action="defer_scheduled_backups"} 0.0',
+            output,
+        )
+        self.assertIn(
+            'dumb_resource_protection_action_eligible{action="limit_preinstall_parallelism"} 1.0',
+            output,
+        )
+        self.assertNotIn("private pressure detail", output)
+        self.assertNotIn("/private/cgroup", output)
+
+    def test_malformed_resource_protection_status_fails_closed(self):
+        output = render_prometheus_system_metrics(
+            {},
+            {
+                "state": "private-state",
+                "automation_eligible": "true",
+                "eligible_actions": ["private-action"],
+            },
+        ).decode("utf-8")
+
+        self.assertIn('dumb_resource_protection_state{state="unknown"} 1.0', output)
+        self.assertIn("dumb_resource_protection_automation_eligible 0.0", output)
+        self.assertIn(
+            'dumb_resource_protection_action_eligible{action="defer_scheduled_updates"} 0.0',
+            output,
+        )
+        self.assertNotIn("private-state", output)
+        self.assertNotIn("private-action", output)
+
 
 if __name__ == "__main__":
     unittest.main()
