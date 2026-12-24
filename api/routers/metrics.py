@@ -72,6 +72,7 @@ async def get_resource_protection_status(
 async def get_prometheus_metrics(
     authorization: str | None = Header(default=None),
     collector=Depends(get_metrics_collector),
+    guard=Depends(_get_resource_guard),
 ):
     token = _get_prometheus_token()
     if not token:
@@ -92,9 +93,12 @@ async def get_prometheus_metrics(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    system = await run_in_threadpool(collector.system_metrics)
+    system, resource_protection = await asyncio.gather(
+        run_in_threadpool(collector.system_metrics),
+        run_in_threadpool(guard.status),
+    )
     return Response(
-        content=render_prometheus_system_metrics(system),
+        content=render_prometheus_system_metrics(system, resource_protection),
         media_type=CONTENT_TYPE_LATEST,
     )
 

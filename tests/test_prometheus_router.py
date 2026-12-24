@@ -10,10 +10,10 @@ from api.routers import metrics as metrics_router
 
 
 class PrometheusMetricsRouterTests(unittest.TestCase):
-    def run_endpoint(self, authorization, collector):
+    def run_endpoint(self, authorization, collector, guard=None):
         return asyncio.run(
             metrics_router.get_prometheus_metrics(
-                authorization=authorization, collector=collector
+                authorization=authorization, collector=collector, guard=guard
             )
         )
 
@@ -70,6 +70,19 @@ class PrometheusMetricsRouterTests(unittest.TestCase):
             "network_interfaces": [{"name": "secret-interface"}],
         }
 
+        class FakeGuard:
+            calls = 0
+
+            def status(self):
+                self.calls += 1
+                return {
+                    "state": "elevated",
+                    "automation_eligible": True,
+                    "eligible_actions": {"defer_scheduled_updates": True},
+                    "reason": "private pressure reason",
+                    "sample": {"cgroup_path": "/private/cgroup"},
+                }
+
         class FakeCollector:
             def system_metrics(self):
                 return system
@@ -85,13 +98,25 @@ class PrometheusMetricsRouterTests(unittest.TestCase):
                 ),
                 patch.dict(os.environ, {"DUMB_PROMETHEUS_TOKEN": "scrape-secret"}),
             ):
-                response = self.run_endpoint("Bearer scrape-secret", FakeCollector())
+                guard = FakeGuard()
+                response = self.run_endpoint(
+                    "Bearer scrape-secret", FakeCollector(), guard
+                )
 
         body = response.body.decode("utf-8")
         self.assertIn("dumb_system_cpu_usage_percent 42.0", body)
+        self.assertIn('dumb_resource_protection_state{state="elevated"} 1.0', body)
+        self.assertIn("dumb_resource_protection_automation_eligible 1.0", body)
+        self.assertIn(
+            'dumb_resource_protection_action_eligible{action="defer_scheduled_updates"} 1.0',
+            body,
+        )
         self.assertNotIn("/secret/path", body)
         self.assertNotIn("secret-interface", body)
+        self.assertNotIn("private pressure reason", body)
+        self.assertNotIn("/private/cgroup", body)
         self.assertIn("text/plain", response.headers["content-type"])
+        self.assertEqual(guard.calls, 1)
 
     def test_docker_secret_takes_precedence_over_the_environment_token(self):
         collector = type("Collector", (), {"system_metrics": lambda self: {}})()
@@ -106,7 +131,11 @@ class PrometheusMetricsRouterTests(unittest.TestCase):
                 patch.dict(os.environ, {"DUMB_PROMETHEUS_TOKEN": "env-secret"}),
             ):
                 self.assert_endpoint_error(401, "Bearer env-secret", collector)
-                response = self.run_endpoint("Bearer docker-secret", collector)
+                response = self.run_endpoint(
+                    "Bearer docker-secret",
+                    collector,
+                    type("Guard", (), {"status": lambda self: {}})(),
+                )
 
         self.assertIn("text/plain", response.headers["content-type"])
 
@@ -123,7 +152,9 @@ class PrometheusMetricsRouterTests(unittest.TestCase):
         async def verify_responsiveness():
             request = asyncio.create_task(
                 metrics_router.get_prometheus_metrics(
-                    authorization="Bearer scrape-secret", collector=FakeCollector()
+                    authorization="Bearer scrape-secret",
+                    collector=FakeCollector(),
+                    guard=type("Guard", (), {"status": lambda self: {}})(),
                 )
             )
             entered = await asyncio.to_thread(collection_entered.wait, 1)
