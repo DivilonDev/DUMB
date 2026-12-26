@@ -670,11 +670,13 @@ time.sleep(60)
         except (FileNotFoundError, ProcessLookupError):
             pass  # The terminated reader may already have been reaped.
         else:
-            self.assertEqual(state, "Z")
+            # Linux /proc may briefly report a terminated task as X (dead)
+            # instead of Z (zombie) before its proc entry disappears.
+            self.assertIn(state, ("X", "Z"))
 
     def test_cancel_reader_inspection_handles_reaping_but_rejects_live_state(self):
         exists, read_text = Path.exists, Path.read_text
-        for state in (None, "R"):
+        for state in (None, "X", "Z", "R", "S"):
             with self.subTest(state=state):
                 inspected = []
 
@@ -700,10 +702,12 @@ time.sleep(60)
                     patch.object(Path, "exists", present),
                     patch.object(Path, "read_text", inspect),
                 ):
-                    if state is None:
+                    if state in (None, "X", "Z"):
                         self.test_cancel_kills_only_helper_group_and_terminates_reader()
                     else:
-                        with self.assertRaisesRegex(AssertionError, "'R' != 'Z'"):
+                        with self.assertRaisesRegex(
+                            AssertionError, rf"'{state}' not found in \('X', 'Z'\)"
+                        ):
                             self.test_cancel_kills_only_helper_group_and_terminates_reader()
                 self.assertEqual(len(inspected), 1)
 
