@@ -36,12 +36,26 @@ class HelperAssignmentConfigTests(unittest.TestCase):
     def test_dashboard_pin_is_a_default_not_a_source_override(self):
         cls = manager_class()
         defaults_path = ROOT / "utils/dumb_config.json"
-        default_sha = json.loads(defaults_path.read_text())["dumb"]["frontend"][
-            "commit_sha"
-        ]
+        defaults = json.loads(defaults_path.read_text())["dumb"]["frontend"]
+        default_sha = defaults["commit_sha"]
+        # The two dashboard migrations preserve distinct repositories. The
+        # implicit pin is valid only for the configured default repository.
+        canonical_owners = {
+            "NicoCapalbo": "I-am-PUID-0",
+            "I-am-PUID-0": "I-am-PUID-0",
+            "divicioso": "DivilonDev",
+            "DivilonDev": "DivilonDev",
+        }
+        migrated_selections = tuple(
+            (
+                {"repo_owner": owner, "repo_name": "dmbdb"},
+                default_sha if canonical == defaults["repo_owner"] else "",
+            )
+            for owner, canonical in canonical_owners.items()
+        )
         for selection, expected in (
             ({}, default_sha),
-            ({"repo_owner": "NicoCapalbo", "repo_name": "dmbdb"}, default_sha),
+            *migrated_selections,
             ({"branch_enabled": True, "branch": "test-branch"}, ""),
             ({"release_version_enabled": True, "release_version": "v1.2.3"}, ""),
             ({"repo_owner": "custom"}, ""),
@@ -65,8 +79,12 @@ class HelperAssignmentConfigTests(unittest.TestCase):
                     saved = json.loads(path.read_text())["dumb"]["frontend"]
                     self.assertEqual(saved["commit_sha"], expected)
                     for key, value in selection.items():
-                        if key != "repo_owner" or value != "NicoCapalbo":
-                            self.assertEqual(saved[key], value)
+                        expected_value = (
+                            canonical_owners.get(value, value)
+                            if key == "repo_owner"
+                            else value
+                        )
+                        self.assertEqual(saved[key], expected_value)
                 self.assertEqual(Path(str(path) + ".bak").read_bytes(), original)
 
     def test_dashboard_transfer_preserves_forks_pins_and_original_backup(self):
