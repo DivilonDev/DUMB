@@ -142,6 +142,8 @@ jobs:
 
       - name: Unit tests
         if: needs.route.outputs.profile != 'quick'
+        env:
+          PYTHONFAULTHANDLER: "1"
         run: poetry run python -m unittest discover -s tests
 
       - name: Root Audiobookshelf build ownership regressions
