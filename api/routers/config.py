@@ -14,6 +14,7 @@ from utils.dependencies import (
     get_optional_current_user,
 )
 from utils.config_loader import CONFIG_MANAGER, find_service_config
+from utils.security_audit import annotate
 from utils.config_write_lock import CONFIGURATION_WRITE_LOCK
 from utils.infinidysk_v2_support import generation, validate_candidate
 from utils.infinidysk_migration_admission import (
@@ -1281,6 +1282,7 @@ def update_config(
     process_handler=Depends(get_process_handler),
     updater=Depends(get_updater),
 ):
+    annotate(target=request.process_name or "DUMB", fields=request.updates)
     if request.process_name:
         process_name = request.process_name
         updates = request.updates
@@ -1737,6 +1739,10 @@ def handle_service_config(
 ):
     service_name = request.service_name
     updates = request.updates
+    annotate(
+        target=service_name,
+        operation="write_service_config" if updates else "read_service_config",
+    )
     logger.info(f"Handling config for service: {service_name}")
 
     service_config, service_path = find_service_config(
