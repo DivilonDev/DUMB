@@ -152,11 +152,17 @@ class AuthProviderConfigTests(unittest.TestCase):
             )
             self.assertIsNotNone(manager.authenticate_user("alice", "🔐" * 40))
             self.assertFalse(manager.validate_token_principal(old_local_token))
-            with patch.object(auth_utils, "_auth_config_manager", manager):
-                new_token = auth_utils.create_token_pair(
-                    "alice", token_version=manager.get_user("alice").token_version
+            with (
+                patch.object(auth_utils, "_auth_config_manager", manager),
+                patch("api.routers.auth.AUTH_CONFIG", manager),
+                patch("api.routers.auth.annotate") as audit_annotation,
+            ):
+                new_token = login(
+                    LoginRequest(username="alice", password="🔐" * 40),
+                    logger=types.SimpleNamespace(info=lambda message: None),
                 )
                 decoded_new_token = auth_utils.decode_token(new_token.access_token)
+            audit_annotation.assert_called_once_with(actor="alice", provider="local")
             self.assertTrue(manager.validate_token_principal(decoded_new_token))
 
     def test_login_returns_retryable_status_when_password_kdf_is_busy(self):

@@ -8,6 +8,7 @@ from utils.whisparr_settings import (
 )
 from utils.tautulli_update import tautulli_persistent_excludes
 from utils.global_logger import logger
+from utils.resource_pressure import pressure_snapshot
 from utils.logger import format_time
 from utils.versions import Versions, display_version
 from utils.download import Downloader
@@ -188,6 +189,8 @@ class Update:
     _active_scheduled_work = {}
     _scheduled_work_limits = {"update": 1, "api": 1, "symlink_backup": 1}
     _scheduled_report_interval = 60
+    _pressure_deferred_updates = set()
+    _next_resume_at = 0.0
     _scheduled_long_running_seconds = 300
     _jobs = {}
     _next_check_at = {}
@@ -321,6 +324,27 @@ class Update:
         finally:
             INFINIDYSK_MIGRATION_ADMISSION_LOCK.release()
 
+    @classmethod
+    def _update_pressure_reason(cls, process_name, busy):
+        # Under the scheduled work lock. Track names for pacing, never saved
+        # callbacks: the regular scheduler still owns cancellation and due times.
+        restart = (CONFIG_MANAGER.get("dumb") or {}).get("auto_restart") or {}
+        if not (restart.get("pressure") or {}).get("defer_updates", True):
+            cls._pressure_deferred_updates.clear()
+            cls._next_resume_at = 0.0
+            return None
+        if pressure_snapshot()["active"]:
+            cls._pressure_deferred_updates.add(process_name)
+            return "resource_pressure"
+        if process_name in cls._pressure_deferred_updates:
+            now = time.monotonic()
+            if now < cls._next_resume_at:
+                return "pressure_recovery"
+            if not busy:
+                cls._pressure_deferred_updates.discard(process_name)
+                cls._next_resume_at = now + 5
+        return None
+
     def _dispatch_scheduled_work_admitted(self, kind, process_name, callback, *args):
         if self.process_handler.shutting_down:
             return False
@@ -333,7 +357,13 @@ class Update:
                 for (active_kind, name) in Update._active_scheduled_work
                 if active_kind == kind
             ]
-            if len(running) >= Update._scheduled_work_limits[kind]:
+            busy = len(running) >= Update._scheduled_work_limits[kind]
+            reason = (
+                self._update_pressure_reason(process_name, busy)
+                if kind == "update"
+                else None
+            )
+            if busy or reason:
                 record = None
             else:
                 record = {
@@ -350,9 +380,12 @@ class Update:
                 kind,
                 process_name,
                 "deferred",
-                reason="scheduled_worker_busy",
+                reason=reason or "scheduled_worker_busy",
                 message=(
-                    f"Scheduled {kind} deferred while {', '.join(running)} is running. "
+                    "Scheduled update deferred during resource pressure or recovery. "
+                    "Will retry on the next scheduler tick."
+                    if reason
+                    else f"Scheduled {kind} deferred while {', '.join(running)} is running. "
                     "Will retry on the next scheduler tick."
                 ),
             )
@@ -4346,6 +4379,8 @@ class Update:
                 pass
             Update._jobs.pop(process_name, None)
         Update._next_check_at.pop(process_name, None)
+        with Update._scheduled_work_lock:
+            Update._pressure_deferred_updates.discard(process_name)
 
     def update_schedule(self, process_name, config, key, instance_name):
         commit_sha = str(config.get("commit_sha") or "").strip().lower()
@@ -7705,6 +7740,9 @@ class Update:
         last_reason = "Service did not become ready."
         while time.monotonic() < deadline:
             readiness = self.process_handler.get_service_readiness(process_name)
+            if (readiness.get("health_details") or {}).get("pending"):
+                time.sleep(2)
+                continue
             state = readiness.get("state")
             last_reason = readiness.get("reason") or last_reason
             # Application probes are expected to be unhealthy briefly while a

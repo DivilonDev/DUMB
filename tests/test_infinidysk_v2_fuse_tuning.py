@@ -676,7 +676,15 @@ time.sleep(60)
 
     def test_cancel_reader_inspection_handles_reaping_but_rejects_live_state(self):
         exists, read_text = Path.exists, Path.read_text
-        for state in (None, "X", "Z", "R", "S"):
+        for state in (
+            FileNotFoundError,
+            ProcessLookupError,
+            PermissionError,
+            "X",
+            "Z",
+            "R",
+            "S",
+        ):
             with self.subTest(state=state):
                 inspected = []
 
@@ -693,8 +701,8 @@ time.sleep(60)
                 def inspect(path, *args, **kwargs):
                     if reader_stat(path):
                         inspected.append(path)
-                        if state is None:
-                            raise FileNotFoundError(path)
+                        if not isinstance(state, str):
+                            raise state(path)
                         return f"1 (reader) {state}"
                     return read_text(path, *args, **kwargs)
 
@@ -702,7 +710,10 @@ time.sleep(60)
                     patch.object(Path, "exists", present),
                     patch.object(Path, "read_text", inspect),
                 ):
-                    if state in (None, "X", "Z"):
+                    if state is PermissionError:
+                        with self.assertRaises(PermissionError):
+                            self.test_cancel_kills_only_helper_group_and_terminates_reader()
+                    elif state in (FileNotFoundError, ProcessLookupError, "X", "Z"):
                         self.test_cancel_kills_only_helper_group_and_terminates_reader()
                     else:
                         with self.assertRaisesRegex(
