@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -139,6 +140,305 @@ class Processes(unittest.TestCase):
         (self.proc / "1/exe").symlink_to("/sbin/init")
         self.assertFalse(self.inventory().container)
 
+    def health_probe(self):
+        script = self.proc / "healthcheck.py"
+        script.write_text("packaged fixture")
+        script.chmod(0o644)
+        image = Path(sys.executable).resolve()
+        path = self.process(3, 0, "python3.11", uid=0)
+        (path / "status").write_text("Uid: 0 0\nGid: 0 0\nCapEff: 0000\n")
+        (self.proc / "uptime").write_text("1.0 0.0")
+        for d in (path, self.proc / "2"):
+            (d / "exe").unlink()
+            (d / "exe").symlink_to(image)
+            (d / "root").symlink_to(self.proc)
+            for ns in ("pid", "user", "net"):
+                (d / "ns" / ns).symlink_to(self.proc / "stat")
+        (path / "fdinfo").mkdir()
+        (path / "fd/3").symlink_to(script)
+        (path / "fdinfo/3").write_text(
+            "flags: 02400000\nlock: 1: FLOCK ADVISORY READ 3 00:00:42 0 EOF\n"
+        )
+        self.enterContext(patch("utils.security_healthcheck.SCRIPT", script))
+        self.enterContext(
+            patch(
+                "utils.security_healthcheck._trusted",
+                side_effect=lambda info: info.st_uid == os.geteuid()
+                and not info.st_mode & 0o022,
+            )
+        )
+        return path, script
+
+    def test_packaged_health_check_only_explains_expected_readonly_handle(self):
+        path, script = self.health_probe()
+        sensitive = {}
+        for fd, role in ((4, "controller settings"), (5, "authentication database")):
+            leaf = self.proc / f"example-{fd}"
+            leaf.touch()
+            (path / f"fd/{fd}").symlink_to(leaf)
+            (path / f"fdinfo/{fd}").write_text("flags: 02100000\n")
+            sensitive[str(leaf)] = ("DUMB", role)
+        self.listen(3, 44, 7001)
+        self.endpoint(3, 45, peer="08080808:01BB")
+        source = self.inventory()
+        source.scan(True, sensitive)
+        self.assertEqual(source.rows[3]["ownership"], "healthcheck")
+        self.assertNotIn("rule", source.rows[3])
+        rows = {r["path"]: r for r in source.files(sensitive)}
+        self.assertNotIn("rule", rows["controller settings"])
+        self.assertIn("read-only", rows["controller settings"]["context"])
+        self.assertEqual(
+            rows["authentication database"]["rule"], "cross-service-descriptor"
+        )
+        self.assertEqual(
+            {r["rule"] for r in source.network()},
+            {"unexpected-listener", "unknown-public-peer"},
+        )
+        self.assertNotIn(str(script), json.dumps(source.rows))
+
+        def both_flagged():
+            self.assertEqual(
+                {r["path"]: r.get("rule") for r in source.files(sensitive)},
+                {
+                    "controller settings": "cross-service-descriptor",
+                    "authentication database": "cross-service-descriptor",
+                },
+            )
+
+        (path / "fdinfo/4").write_text("flags: 02100002\n")
+        both_flagged()
+        (path / "fdinfo/4").write_text("flags: 02100000\n")
+        (path / "fd/3").unlink()
+        both_flagged()
+
+    def test_controller_health_check_requires_direct_parent_and_marker(self):
+        path, _ = self.health_probe()
+        (path / "stat").write_text("3 (probe) S 2 " + "0 " * 17 + "3")
+        inv = self.inventory()
+        inv.scan(False, {})
+        self.assertEqual(inv.rows[3]["ownership"], "healthcheck")
+        self.assertIn("Controller-launched", inv.rows[3]["context"])
+        (path / "fd/3").unlink()
+        inv = self.inventory()
+        inv.scan(False, {})
+        self.assertEqual(inv.rows[3]["rule"], "unknown-process")
+        self.assertIn("no verified service", inv.rows[3]["context"])
+
+    def test_partial_controller_child_does_not_claim_a_missing_receipt(self):
+        path = self.process(3, 2, "python")
+        for name in ("exe", "status"):
+            with self.subTest(missing=name):
+                original = path / name
+                saved = path / "saved"
+                original.rename(saved)
+                try:
+                    inv = self.inventory()
+                    inv.scan(False, {})
+                    self.assertEqual(inv.rows[3]["rule"], "unknown-process")
+                    self.assertIn("unavailable", inv.rows[3]["context"])
+                    self.assertNotIn("no verified service", inv.rows[3]["context"])
+                finally:
+                    saved.rename(original)
+
+    def test_diagnostic_evidence_does_not_exempt_sockets_or_files(self):
+        from utils import security_diagnostics as diagnostics
+
+        path = self.process(3, 2, "python")
+        (path / "exe").unlink()
+        (path / "exe").symlink_to(Path(sys.executable).resolve())
+        leaf = self.proc / "settings"
+        leaf.touch()
+        (path / "fd/4").symlink_to(leaf)
+        sensitive = {str(leaf): ("DUMB", "controller settings")}
+        child = SimpleNamespace(pid=3, returncode=None)
+        self.listen(3, 44, 7001)
+        self.endpoint(3, 45, peer="08080808:01BB")
+
+        def sample():
+            inv = self.inventory()
+            inv.scan(True, sensitive)
+            return inv
+
+        with (
+            patch.object(diagnostics.os, "getpid", return_value=2),
+            patch.object(diagnostics.time, "monotonic", return_value=10),
+            patch.object(diagnostics, "_active", (child, 3, 1234, 1234, 11)),
+        ):
+            inv = sample()
+            self.assertEqual(inv.rows[3]["ownership"], "diagnostic")
+            self.assertEqual(
+                inv.files(sensitive)[0]["rule"], "cross-service-descriptor"
+            )
+            self.assertEqual(
+                {r["rule"] for r in inv.network()},
+                {"unexpected-listener", "unknown-public-peer"},
+            )
+            child.returncode = 0
+            self.assertEqual(sample().rows[3]["rule"], "unknown-process")
+            child.returncode = None
+            for receipt in (
+                (child, 3, 1234, 1234, 10),
+                (child, 4, 1234, 1234, 11),
+                (child, 3, 0, 1234, 11),
+            ):
+                with patch.object(diagnostics, "_active", receipt):
+                    self.assertEqual(sample().rows[3]["rule"], "unknown-process")
+        self.assertEqual(sample().rows[3]["rule"], "unknown-process")
+
+    def test_diagnostic_receipt_ends_on_error_and_requires_real_controller_parent(self):
+        import io
+        from utils import security_diagnostics as diagnostics
+
+        child = SimpleNamespace(pid=3, returncode=None)
+        for parent in (2, 5):
+            record = f"3 (test ) worker) S {parent} " + "0 " * 17 + "9"
+            with (
+                patch("builtins.open", return_value=io.BytesIO(record.encode())),
+                patch.object(diagnostics.os, "getpid", return_value=2),
+                self.assertRaises(TimeoutError),
+            ):
+                with diagnostics.storage_probe(child, 1234, 1234, 6):
+                    self.assertEqual(diagnostics._active is not None, parent == 2)
+                    if parent == 2:
+                        self.assertEqual(diagnostics._active[1], 9)
+                    raise TimeoutError
+            self.assertIsNone(diagnostics._active)
+        with patch("builtins.open", side_effect=FileNotFoundError):
+            with diagnostics.storage_probe(child, 1234, 1234, 6):
+                self.assertIsNone(diagnostics._active)
+
+    def test_unregistered_launch_is_not_trusted_by_name_or_parent_absence(self):
+        self.process(3, 0, "node", uid=0)
+        inv = self.inventory()
+        inv.scan(False, {})
+        self.assertEqual(inv.rows[3]["rule"], "unknown-process")
+        self.assertIn("Parent not visible", inv.rows[3]["context"])
+        self.assertEqual(inv.rows[3]["launch_origin"], "external_candidate")
+        self.assertNotIn("do-not-read-this", json.dumps(inv.rows))
+
+    def test_launch_origin_requires_visible_generation_and_preserves_warnings(self):
+        self.process(3, 2, "node")
+        self.process(4, 3, "psql")
+        self.process(5, 0, "node")
+        self.process(6, 5, "psql")
+        self.process(7, 1, "node")
+        self.endpoint(6, 100, peer="01010101:01BB")
+        inv = self.inventory()
+        inv.scan(True, {})
+        for pid, expected in (
+            (3, "controller_child"),
+            (4, "controller_descendant"),
+            (5, "external_candidate"),
+            (6, "external_candidate"),
+            (7, "unknown"),
+        ):
+            row = inv.rows[pid]
+            self.assertEqual(row["launch_origin"], expected)
+            self.assertEqual(row["rule"], "unknown-process")
+            self.assertEqual(row["ownership"], "unrecognized")
+        [peer] = inv.network()
+        self.assertEqual(peer["launch_origin"], "external_candidate")
+        self.assertEqual(peer["rule"], "unknown-public-peer")
+        self.assertNotIn("do-not-read-this", json.dumps(inv.rows))
+        (self.proc / "5/stat").write_text("5 (changed) S 0 " + "0 " * 17 + "999")
+        self.assertEqual(inv._process(6)["launch_origin"], "unknown")
+        inv.container = False
+        self.assertEqual(inv._process(5)["launch_origin"], "unknown")
+
+    def test_healthcheck_read_does_not_mask_a_second_writable_descriptor(self):
+        path, _ = self.health_probe()
+        leaf = self.proc / "settings"
+        leaf.touch()
+        for fd, flags in ((4, "02100002"), (5, "02100000")):
+            (path / f"fd/{fd}").symlink_to(leaf)
+            (path / f"fdinfo/{fd}").write_text(f"flags: {flags}\n")
+        sensitive = {str(leaf): ("DUMB", "controller settings")}
+        source = self.inventory()
+        source.scan(False, sensitive)
+        for _ in range(2):
+            [row] = source.files(sensitive)
+            self.assertEqual(row.get("rule"), "cross-service-descriptor")
+            source.holders.reverse()
+
+    def test_literal_descriptor_evidence_survives_inaccessible_mounts(self):
+        path = self.process(3, 2, "Sonarr", service="TV")
+        config = {"_controller_config_path": "/config/dumb_config.json"}
+        (path / "fd/4").symlink_to(config["_controller_config_path"])
+        for mount_table in (
+            {"return_value": {Path("/config")}},
+            {"side_effect": PermissionError},
+        ):
+            source = self.inventory()
+            issues = set()
+            with patch.object(collectors, "_excluded_mounts", **mount_table):
+                sensitive, checks = collectors._descriptor_targets(config, issues)
+            self.assertTrue(issues)
+            source.scan(False, sensitive)
+            [observed] = collectors._verified_files(source, sensitive, checks, issues)
+            self.assertEqual(observed["rule"], "cross-service-descriptor")
+            self.assertEqual(observed["path"], "controller settings")
+
+    def test_shared_service_config_does_not_make_a_co_owner_an_intruder(self):
+        path = self.process(3, 2, "rclone", service="Second")
+        other = self.process(4, 2, "Sonarr", service="TV")
+        common = self.proc / "rclone.config"
+        common.touch()
+        for target in (path, other):
+            (target / "fd/7").symlink_to(common)
+        config = {
+            **PROFILE,
+            "rclone": {
+                "instances": {
+                    name: dict(enabled=True, process_name=name, config_file=str(common))
+                    for name in ("First", "Second")
+                }
+            },
+        }
+        source = Inventory(config, self.managed, self.proc, 2, True)
+        issues = set()
+        sensitive, checks = collectors._descriptor_targets(config, issues)
+        source.scan(False, sensitive)
+        rows = {
+            r["pid"]: r
+            for r in collectors._verified_files(source, sensitive, checks, issues)
+        }
+        self.assertNotIn("rule", rows[3])
+        self.assertEqual(rows[3]["owner"], "Second")
+        self.assertEqual(rows[4]["rule"], "cross-service-descriptor")
+        self.assertNotIn(str(common), json.dumps(rows))
+
+    def test_untrusted_marker_and_lookalikes_are_not_health_checks(self):
+        path, script = self.health_probe()
+
+        def rejected():
+            source = self.inventory()
+            source.scan(False, {})
+            self.assertEqual(source.rows[3]["ownership"], "unrecognized")
+            self.assertIn(source.rows[3]["rule"], {"unknown-process", "unusual-image"})
+
+        for file, bad in (
+            (path / "fdinfo/3", "flags: 02400000\n"),
+            (
+                path / "fdinfo/3",
+                "flags: 02400000\nlock: 1: FLOCK ADVISORY READ 4 00:00:42 0 EOF\n",
+            ),
+            (self.proc / "uptime", "900 0"),
+            (path / "status", "Uid: 0 1234\nGid: 0 0\nCapEff: 0000\n"),
+        ):
+            old = file.read_text()
+            file.write_text(bad)
+            rejected()
+            file.write_text(old)
+        script.chmod(0o666)
+        rejected()
+        script.chmod(0o644)
+        (path / "ns/net").unlink()
+        rejected()
+        (path / "ns/net").symlink_to(self.proc / "stat")
+        (path / "exe").unlink()
+        (path / "exe").symlink_to("/usr/bin/env")
+        rejected()
+
     def test_scoped_socket_must_still_belong_to_same_process(self):
         path = self.process(3, 2, "Sonarr", service="TV")
         self.endpoint(3, 31)
@@ -154,6 +454,143 @@ class Processes(unittest.TestCase):
         new.scan(False, {})
         self.assertNotEqual(source.rows[3]["key"], new.rows[3]["key"])
         self.assertEqual(new.rows[3]["ownership"], "unrecognized")
+
+    def test_local_pair_requires_unique_managed_peer_and_listener(self):
+        self.process(3, 2, "Sonarr", service="TV")
+        self.process(4, 2, "postgres", service="DB")
+        for pid in (3, 4):
+            self.managed[pid]["managed_service"] = True
+        fixed, client = "0100007F:231D", "0100007F:C001"
+        self.endpoint(3, 10, local="00000000:231D", peer="00000000:0000", status="0A")
+        self.endpoint(4, 11, local=client, peer=fixed)
+
+        def scan():
+            inventory = self.inventory()
+            inventory.scan(True, {})
+            return inventory
+
+        def marked(source):
+            return [r for r in source.network() if "local_peer" in r]
+
+        self.assertFalse(marked(scan()))
+        self.endpoint(3, 12, local=fixed, peer=client)
+        source = scan()
+        [row] = marked(source)
+        self.assertEqual(
+            row["local_peer"], dict(service="TV", pid=3, start_ticks=3, user=1234)
+        )
+        self.assertEqual((row["direction"], row["confidence"]), ("unknown", "unknown"))
+        self.assertEqual((row["port"], row["local_port"]), (8989, 49153))
+        self.assertFalse(
+            any("local_peer" in r for r in source.network(listeners_only=True))
+        )
+        source.partial.add("incomplete")
+        self.assertFalse(marked(source))
+        source.partial.clear()
+        for pid in (3, 4):
+            self.managed[pid]["managed_service"] = False
+            self.assertFalse(marked(source))
+            self.managed[pid]["managed_service"] = True
+        self.assertTrue(marked(source))
+        source.lxc_guest = True
+        self.assertFalse(marked(source))
+        source = scan()
+        source.fds["11"].append((3, None))
+        self.assertFalse(marked(source))
+        source.fds["11"].pop()
+        with patch.dict(source.profiles["TV"][1], port=9000):
+            self.assertFalse(marked(source))
+        self.assertTrue(marked(source))
+        self.endpoint(3, 14, local=fixed, peer="00000000:0000", status="0A")
+        self.assertFalse(marked(scan()))
+
+    def test_only_verified_docker_resolver_peers_are_marked(self):
+        self.process(3, 2, "Sonarr", service="TV")
+        self.managed[3]["managed_service"] = True
+        self.process(4, 3, "helper")
+        self.process(5, 1, "other")
+        resolver = "0B00007F:0035"
+        for inode, pid in enumerate((3, 3, 4, 5), 10):
+            self.endpoint(
+                pid, inode, proto="udp", local=f"0100007F:C0{inode}", peer=resolver
+            )
+        self.endpoint(3, 14, proto="udp", peer="0C00007F:0035")
+        self.endpoint(3, 15, proto="udp", peer="0B00007F:0036")
+        self.endpoint(3, 16, proto="udp", peer="010200C0:0035")
+        self.endpoint(3, 17, proto="udp", peer=resolver, status="07")
+        self.endpoint(3, 18, proto="udp", peer=resolver, local="0100007F:0035")
+        self.endpoint(3, 19, proto="udp", peer=resolver, local="0100007F:C019")
+        self.endpoint(4, 20, proto="udp", local=resolver, peer="0100007F:C019")
+        self.endpoint(3, 21, proto="udp", peer=resolver, local="0100007F:C021")
+        (self.proc / "4/fd/22").symlink_to("socket:[21]")
+        source = self.inventory()
+        source.scan(True, {})
+
+        def marked():
+            return [row for row in source.network() if row.get("dns_resolver_socket")]
+
+        with patch("utils.security_dns.configured", return_value=True) as configured:
+            rows = marked()
+            configured.assert_called_once_with()
+            self.assertEqual([r["key"].split(":")[-1] for r in rows], ["10", "11"])
+            self.assertTrue(
+                all(r["direction"] == r["confidence"] == "unknown" for r in rows)
+            )
+            self.assertTrue(all(r["managed_socket"] for r in rows))
+            self.assertEqual(source.network(listeners_only=True), [])
+            source.lxc_guest = True
+            self.assertFalse(marked())
+            source.lxc_guest = False
+            source.partial.clear()
+            source.container = False
+            self.assertFalse(marked())
+            source.container = True
+            self.managed[3]["managed_service"] = False
+            self.assertFalse(marked())
+            self.managed[3]["managed_service"] = True
+            self.assertTrue(marked())
+            source.partial.add("incomplete")
+            self.assertFalse(marked())
+            source.partial.clear()
+        with patch("utils.security_dns.configured", return_value=False):
+            self.assertFalse(marked())
+
+    def test_numeric_docker_resolver_requires_a_trusted_bounded_file(self):
+        from utils import security_dns
+
+        path = self.proc / "resolv.conf"
+        with (
+            patch.object(security_dns, "RESOLV_CONF", path),
+            patch.object(security_dns, "_ROOT_UID", os.geteuid()),
+        ):
+            self.assertFalse(security_dns.configured())
+            path.write_bytes(
+                b"# note\n nameserver\t127.0.0.11 # local\noptions ndots:0\n"
+            )
+            path.chmod(0o644)
+            self.assertTrue(security_dns.configured())
+            with patch.object(security_dns, "_ROOT_UID", os.geteuid() + 1):
+                self.assertFalse(security_dns.configured())
+            path.chmod(0o666)
+            self.assertFalse(security_dns.configured())
+            path.chmod(0o644)
+            for content in (
+                b"# nameserver 127.0.0.11",
+                b"nameserver 127.0.0.110",
+                b"nameserver resolver.example",
+                b"search 127.0.0.11",
+                b"nameserver 127.0.0.11 extra",
+                b"nameserver 127.0.0.11\n" + b"x" * 65536,
+            ):
+                path.write_bytes(content)
+                self.assertFalse(security_dns.configured())
+            path.write_bytes(b"nameserver 127.0.0.11")
+            path.rename(self.proc / "mock")
+            path.symlink_to("mock")
+            self.assertFalse(security_dns.configured())
+            path.unlink()
+            os.mkfifo(path)
+            self.assertFalse(security_dns.configured())
 
     def test_inbound_peer_pairing_and_udp_are_not_invented_sessions(self):
         self.process(3, 2, "postgres", service="DB")
@@ -223,6 +660,34 @@ class Processes(unittest.TestCase):
         self.endpoint(
             pid, inode, status="0A", local=f"{host}:{port:04X}", peer="00000000:0000"
         )
+
+    def test_sabnzbd_native_marker_requires_direct_managed_venv_generation(self):
+        image = "/opt/sabnzbd/.venv/bin/python"
+        path = self.launch(3, image, "Example")
+        self.launch(4, image, parent=3)
+        self.listen(3, 100, 8085)
+        self.endpoint(3, 101, peer="010200C0:0233")
+        self.endpoint(4, 102, peer="010200C0:0233")
+
+        def markers(**changes):
+            inventory = self.sockets("sabnzbd", {"port": 8085, **changes})
+            return sorted(
+                int(r["key"].split(":")[-1])
+                for r in inventory.network()
+                if r.get("sabnzbd_native")
+            )
+
+        self.assertEqual(markers(), [100, 101])
+        self.assertEqual(markers(runtime_dir="/opt/other"), [])
+        self.assertEqual(markers(enabled=False), [])
+        self.managed[3]["managed_service"] = False
+        self.assertEqual(markers(), [])
+        self.managed[3]["managed_service"] = True
+        source = self.sockets("sabnzbd", {"port": 8085})
+        (path / "exe").unlink()
+        (path / "exe").symlink_to("/usr/bin/python")
+        self.assertFalse(any(r.get("sabnzbd_native") for r in source.network()))
+        self.assertEqual(markers(), [])
 
     def test_silo_compatibility_ports_are_bound_to_the_service_and_effective_settings(
         self,
@@ -314,6 +779,9 @@ class Processes(unittest.TestCase):
         self.assertEqual(len(rows), 4)
         self.assertNotIn("rule", rows[100])
         self.assertIn("FFprobe", rows[100]["context"])
+        self.assertEqual(rows[100]["ffprobe_match"], "same_sample")
+        self.assertNotIn("listener_unpaired", rows[100])
+        self.assertTrue(rows[102]["listener_unpaired"])
         self.assertIn("not sampled", rows[100]["context"])
         self.assertNotIn("infinidysk_native", rows[101])
         self.assertEqual(rows[102]["rule"], "unexpected-listener")
@@ -400,6 +868,8 @@ class Processes(unittest.TestCase):
         def unexpected():
             for row in self.native().network(listeners_only=True):
                 self.assertEqual(row["rule"], "unexpected-listener")
+                self.assertNotIn("listener_unpaired", row)
+                self.assertNotIn("ffprobe_match", row)
 
         unexpected()
         (self.proc / "5/fd/102").unlink()

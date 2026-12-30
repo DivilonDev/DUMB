@@ -14,7 +14,7 @@ from utils.auth import (
     decode_token,
     password_byte_length,
 )
-from utils.auth_config import AuthConfigManager
+from utils.auth_config import RouterAuthConfig
 from utils.dependencies import get_logger, get_optional_current_user
 from utils.oidc import OIDCError, OIDC_FLOWS, resolved_endpoints
 from utils.security_audit import annotate
@@ -22,7 +22,7 @@ from utils.security_audit import annotate
 auth_router = APIRouter()
 
 # Global auth config manager instance
-AUTH_CONFIG = AuthConfigManager()
+AUTH_CONFIG = RouterAuthConfig()
 
 
 class LoginRequest(BaseModel):

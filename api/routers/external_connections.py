@@ -15,6 +15,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from utils import external_connection_policy as policy
+from utils.external_arr_refresh import cancel_refresh
 from utils.external_activity import activity, ViewUnavailable, StaleView
 from utils.external_families import (
     ARR_ACTIVITY,
@@ -35,10 +36,12 @@ from utils.external_disconnect import (
     DisconnectConflict,
     DisconnectNotFound,
     DisconnectStale,
+    DisconnectSurvivorConflict,
     DisconnectUnavailable,
     DisconnectUncertain,
 )
 from utils.external_enrollment import Candidate, Enrollment, EnrollmentError
+from utils.external_metadata import credential_in_metadata
 from utils.external_registry import (
     ExternalRegistry,
     InvalidRegistration,
@@ -49,6 +52,8 @@ from utils.external_registry import (
 
 
 class PrivateRoute(APIRoute):
+    body_limit = 32768
+
     def get_route_handler(self):
         original = super().get_route_handler()
 
@@ -65,7 +70,7 @@ class PrivateRoute(APIRoute):
                         raise HTTPException(415, "Supply a JSON connection request.")
                     raw = bytearray()
                     async for chunk in request.stream():
-                        if len(raw) + len(chunk) > 32768:
+                        if len(raw) + len(chunk) > self.body_limit:
                             raise HTTPException(413, "Connection request too large.")
                         raw.extend(chunk)
                     request._body = bytes(raw)
@@ -97,6 +102,17 @@ class PrivateRoute(APIRoute):
                     },
                     503,
                 )
+            except DisconnectSurvivorConflict as exc:
+                detail = (
+                    "No checks were saved for the other connections. Verify their "
+                    "credential storage. Review dependencies before disconnecting "
+                    "any remaining active connections, then retry."
+                    if exc.legacy
+                    else "Other connections were added or changed. Restore their "
+                    "previously checked names and addresses or disconnect the new "
+                    "or changed connections, then retry."
+                )
+                response = JSONResponse({"detail": detail}, 409)
             except (RegistryConflict, DisconnectConflict, BlockingIOError):
                 response = JSONResponse(
                     {"detail": "Connection conflict. Refresh and review."}, 409
@@ -188,11 +204,12 @@ class ConnectionInput(BaseModel):
         if (
             not host
             or "://" in label
-            or self.api_key.get_secret_value() in self.label
+            or credential_in_metadata(self.service_key, key, (self.label, self.url))
             or (("." in host or ":" in host) and host.casefold().rstrip(".") in label)
         ):
             raise HTTPException(
-                422, "Use a display name without addresses or credentials."
+                422,
+                "Keep credentials out of names and addresses, and addresses out of display names.",
             )
         return Candidate(
             self.service_key,
@@ -271,10 +288,11 @@ def confirm(body: Confirmation, principal=Depends(_principal)):
 @contextmanager
 def _retirement_guard(directory, service_id, revision):
     # The exclusive policy lease covers both declarations and retirement.
-    # Active credential leases also veto removal. Future monitoring or other
-    # persistent consumers must extend this fence before activation.
+    # Other controllers must still obtain an exclusive credential lease.
     if references(declarations(directory), service_id):
         raise DisconnectConflict("Remove storage references before disconnecting.")
+    if not cancel_refresh(service_id, revision):
+        raise DisconnectConflict("A connection check is draining. Retry disconnect.")
     _window.cache_clear()
     yield True
 

@@ -12,12 +12,15 @@ from collections import defaultdict
 from itertools import islice
 from pathlib import Path
 
+from utils import security_dns, security_healthcheck, security_local
 from utils.security_listeners import (
     probe_listeners,
     silo_compatibility,
     traefik_api_port,
 )
+from utils.security_diagnostics import storage_worker
 from utils.security_lxc import lxc_guest_available
+from utils.security_targets import managed_image_matches
 
 MAX_ROWS = 2000
 MAX_FDS = 32768
@@ -34,7 +37,15 @@ def label(value, fallback="unknown"):
 def service_label(name):
     """Stable public identity; never coalesce distinct private names as 'unknown'."""
     safe = label(name)
-    if safe not in {"unknown", "DUMB", "Linux", "Unrecognized", "LXC guest"}:
+    if safe not in {
+        "unknown",
+        "DUMB",
+        "Linux",
+        "Unrecognized",
+        "LXC guest",
+        "DUMB health check",
+        "DUMB storage diagnostic",
+    }:
         return safe
     # '~' cannot appear in a literal label, so a configured name cannot
     # impersonate one of these pseudonyms or a reserved controller identity.
@@ -324,6 +335,29 @@ class Inventory:
             return "LXC guest", "guest"
         return "Unrecognized", "unrecognized"
 
+    def _launch_origin(self, pid):
+        """Describe visible ancestry, not the actor, authorization or command."""
+        cursor = pid
+        for _ in range(8):
+            parent, ticks = self.stats[cursor]
+            if parent == 0:
+                if self.container and not self.lxc_guest and self.boot and ticks > 0:
+                    return "external_candidate"
+                break
+            if (
+                parent not in self.stats
+                or self.stats[parent][1] > ticks
+                or not self._current(parent)
+            ):
+                break
+            if parent == self.pid:
+                return "controller_child" if cursor == pid else "controller_descendant"
+            # Reparenting to init is not evidence of an external launch.
+            if parent in self.init_pids or parent in self.managed:
+                break
+            cursor = parent
+        return "unknown"
+
     def _process(self, pid):
         directory = self.proc / str(pid)
         parent, ticks = self.stats[pid]
@@ -355,6 +389,19 @@ class Inventory:
         deleted = path.endswith(" (deleted)")
         path = path.removesuffix(" (deleted)")
         exe = label(os.path.basename(path))
+        if (
+            ownership == "unrecognized"
+            and not deleted
+            and path
+            and security_healthcheck.attributed(self, pid, uid, gid)
+        ):
+            display, ownership = "DUMB health check", "healthcheck"
+        elif (
+            ownership == "unrecognized"
+            and not deleted
+            and storage_worker(self, pid, uid, gid, path)
+        ):
+            display, ownership = "DUMB storage diagnostic", "diagnostic"
         if ownership == "child" and exe in _HELPERS.get(kind, ()):
             ownership = "helper"
         row = dict(
@@ -371,6 +418,33 @@ class Inventory:
             summary=f"{exe} ({ownership}, PID {pid})",
             severity="info",
         )
+        if ownership == "healthcheck":
+            origin = "Controller-launched" if parent == self.pid else "Packaged Docker"
+            row["context"] = (
+                f"{origin} health check: interpreter, namespace and script lock matched."
+            )
+        elif ownership == "diagnostic":
+            row["context"] = (
+                "Controller storage diagnostic: active worker, identity and process generation matched."
+            )
+        elif ownership == "unrecognized":
+            origin = row["launch_origin"] = self._launch_origin(pid)
+            if origin == "controller_child":
+                if uid is None or gid is None or not path or deleted:
+                    reason = "Controller child: identity or executable unavailable; diagnostic attribution could not be verified."
+                else:
+                    reason = "Controller child: no verified service or active diagnostic match."
+            elif origin == "controller_descendant":
+                reason = "Controller descendant: no verified service or task match."
+            elif origin == "external_candidate":
+                reason = "Parent not visible at the Docker PID boundary. Possible external launch; no operator or task verified."
+            elif not parent or parent not in self.stats:
+                reason = "Parent not visible. An external launch or maintenance task cannot be verified."
+            else:
+                reason = (
+                    "No verified service or controller task in the observed ancestry."
+                )
+            row["context"] = reason
         if ownership == "guest":
             # The shared display label isn't an application identity. Keep
             # the boot/PID/start generation on all evidence from this process.
@@ -569,7 +643,7 @@ class Inventory:
                 self.partial.add("process changed during sample")
         return list(self.rows.values())
 
-    def files(self, sensitive):
+    def files(self, sensitive, *, literal_only=()):
         rows = {}
         for path, pid, item in self.holders:
             if pid not in self.rows or not self._current(pid):
@@ -589,6 +663,8 @@ class Inventory:
                 continue
             row = self.rows[pid]
             owner, target = sensitive[path]
+            if isinstance(owner, tuple):
+                owner = row["service"] if row["service"] in owner else owner[0]
             key = f"{row['key']}:{owner}:{target}"
             result = dict(
                 key=key,
@@ -602,14 +678,30 @@ class Inventory:
             )
             if "guest_process" in row:
                 result["guest_process"] = row["guest_process"]
-            if row["service"] not in {"DUMB", owner}:
+            if (
+                row.get("ownership") == "healthcheck"
+                and (owner, target) == ("DUMB", "controller settings")
+                and path not in literal_only
+                and security_healthcheck.expected_settings_handle(self, pid, item, path)
+            ):
+                result["context"] = (
+                    "Packaged health check with a read-only controller settings descriptor."
+                )
+            elif row["service"] not in {"DUMB", owner}:
                 _flag(
                     result,
                     "cross-service-descriptor",
                     "medium",
                     "Review the integration; shared configuration can be intentional.",
                 )
-            rows[key] = result
+            if path in literal_only:
+                result["context"] = (
+                    "Literal descriptor path only; target mount could not be verified."
+                )
+            # Multiple descriptors can name the same target. A verified
+            # read-only handle must never hide a concurrent writable one.
+            if key not in rows or result.get("rule"):
+                rows[key] = result
         return list(rows.values())
 
     def _owned_sockets(self):
@@ -662,7 +754,7 @@ class Inventory:
             name = self.service_names.get(pid)
             kind, app = self.profiles.get(name, ("", {}))
             if (
-                kind not in {"silo", "traefik", "infinidysk"}
+                kind not in {"silo", "traefik", "infinidysk", "sabnzbd"}
                 or app.get("enabled") is not True
             ):
                 continue
@@ -691,6 +783,17 @@ class Inventory:
                             "infinidysk",
                         )
                     }
+                elif kind == "sabnzbd":
+                    # The managed installer copies this interpreter into its
+                    # dedicated venv. A generic Python process is not evidence.
+                    runtime = app.get("runtime_dir") or "/opt/sabnzbd"
+                    if (
+                        not isinstance(runtime, str)
+                        or not runtime.startswith("/")
+                        or ".." in Path(runtime).parts
+                    ):
+                        continue
+                    expected = {os.path.join(runtime, ".venv/bin/python")}
                 elif kind == "silo":
                     expected = {
                         os.path.join(app.get("runtime_dir") or "/opt/silo", "silo")
@@ -720,7 +823,12 @@ class Inventory:
                 ):
                     self.partial.add("listener identity changed during sample")
                     continue
-                if image not in expected:
+                if image not in expected and not (
+                    kind == "traefik"
+                    and managed_image_matches(
+                        self.config, kind, app, Path("/traefik/traefik"), image
+                    )
+                ):
                     continue
             except _ERRORS:
                 self.partial.add("listener image unavailable")
@@ -758,10 +866,12 @@ class Inventory:
         owners, children = self._listener_owners(sockets, verified)
         # A competing client or listener may be among the lost sockets.
         # Preserve the finding if attribution cannot exclude that ambiguity.
-        probes = (
+        probes, unpaired = (
             probe_listeners(sockets, children)
-            if self.complete and len(sockets) <= MAX_ROWS
-            else {}
+            if "infinidysk" in owners.values()
+            and self.complete
+            and len(sockets) <= MAX_ROWS
+            else ({}, set())
         )
         listeners = {
             (pid, proto, local)
@@ -774,6 +884,7 @@ class Inventory:
             if remote[1]
         }
         results = {}
+        resolver_configured = None
         for pid, inode, proto, status, local, remote in sockets:
             process = self.rows[pid]
             service = process["service"]
@@ -831,9 +942,36 @@ class Inventory:
             )
             if "guest_process" in process:
                 row["guest_process"] = process["guest_process"]
+            if "launch_origin" in process:
+                row["launch_origin"] = process["launch_origin"]
+            # Retention may only group routine records with affirmative
+            # managed process evidence. Older rows never gain this marker.
+            if process["ownership"] == "managed" and not process.get("rule"):
+                row["managed_socket"] = True
+                if (
+                    status == "01"
+                    and security_dns.resolver_peer(row)
+                    and self.container
+                    and not self.lxc_guest
+                    and self.complete
+                    and len(sockets) <= MAX_ROWS
+                    and len(self.fds[inode]) == 1
+                    and self.boot
+                    and process["parent"] == self.pid
+                    and settings.get("enabled") is True
+                    and self.managed.get(pid, {}).get("managed_service") is True
+                    and self.managed[pid].get("start_time")
+                    and self._service(pid) == (self.service_names.get(pid), "managed")
+                ):
+                    if resolver_configured is None:
+                        resolver_configured = security_dns.configured()
+                    if resolver_configured:
+                        row["dns_resolver_socket"] = True
             owner = owners.get(pid)
             if owner == "infinidysk":
                 row["infinidysk_native"] = True
+            elif owner == "sabnzbd":
+                row["sabnzbd_native"] = True
             if direction == "listener":
                 ports = _ports(settings)
                 api = owner == "traefik" and port == traefik_api_port(settings)
@@ -842,9 +980,19 @@ class Inventory:
                 elif owner == "silo":
                     if context := silo_compatibility(settings).get(port):
                         row["context"] = context
-                elif (pid, inode) in probes and port not in ports:
-                    row["context"] = probes[pid, inode]
-                if process["ownership"] in {"unrecognized", "guest"} or (
+                elif owner == "infinidysk" and port not in ports:
+                    row.update(image_id=process["image_id"], group=process["group"])
+                    if (pid, inode) in probes:
+                        row["context"] = probes[pid, inode]
+                        row["ffprobe_match"] = "same_sample"
+                    elif (pid, inode) in unpaired:
+                        row["listener_unpaired"] = True
+                if process["ownership"] in {
+                    "unrecognized",
+                    "guest",
+                    "healthcheck",
+                    "diagnostic",
+                } or (
                     not row.get("context")
                     and port not in ports
                     and (
@@ -870,6 +1018,8 @@ class Inventory:
             elif scope == "public" and process["ownership"] in {
                 "unrecognized",
                 "guest",
+                "healthcheck",
+                "diagnostic",
             }:
                 _flag(
                     row,
@@ -878,4 +1028,13 @@ class Inventory:
                     "Verify why an unrecognized process has this public peer.",
                 )
             results[key] = row
+        if (
+            not listeners_only
+            and self.complete
+            and self.container
+            and not self.lxc_guest
+            and self.boot
+            and len(sockets) <= MAX_ROWS
+        ):
+            security_local.mark_local_peers(self, results.values(), _ports)
         return list(results.values())

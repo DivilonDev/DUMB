@@ -7,7 +7,9 @@ import os
 from threading import Event, Lock, RLock, Thread
 import time
 
+from utils import security_probe_context, security_registration, security_storage
 from utils.security_audit import audit_row
+from utils import security_socket_health
 from uuid import uuid4
 from utils.security_bursts import burst_events
 from utils.security_evidence import annotate_findings
@@ -70,16 +72,15 @@ def _auth_enabled():
         DEFAULT_AUTH_CONFIG_PATH,
         UserConfig,
     )
-    import stat
+    from utils.controller_storage import check_auth_storage
+    from utils.managed_config_files import read_config
 
     # AuthConfigManager initializes missing files. Observers must never do so.
     path = os.environ.get(AUTH_CONFIG_PATH_ENV) or DEFAULT_AUTH_CONFIG_PATH
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return False
-            return UserConfig.model_validate_json(handle.read(1024 * 1024)).enabled
+        check_auth_storage(path)
+        raw = read_config(path)
+        return len(raw) <= 1024 * 1024 and UserConfig.model_validate_json(raw).enabled
     except (OSError, ValueError):
         return False
 
@@ -142,10 +143,12 @@ class Monitor:
         self.reference = {}
         self.inventory = {}
         self.samples = {}
+        self.socket_health = None
         self.guest_active = False
         self.coverage = {}
         self.due = {}
         self.record_ids = {}
+        self.registrations = {}
         self.retirement_pending = False
         self.queue = deque(maxlen=512)
         self.failures = deque(maxlen=5)
@@ -293,7 +296,9 @@ class Monitor:
         self.guest_active = False
         self.inventory.clear()
         self.samples.clear()
+        self.socket_health = None
         self.record_ids.clear()
+        self.registrations.clear()
         self.coverage.clear()
         self.failures.clear()
         self.due.clear()
@@ -512,8 +517,45 @@ class Monitor:
                     and network_sample
                     and network_sample[2]
                 ):
+                    # Collection can outlive consent. Admit enrichment against
+                    # the current revision, not the one at the start of the poll.
+                    # No resolver work runs under the monitor or database lock.
+                    with self.lock:
+                        if (
+                            self.stop.is_set()
+                            or generation != self.generation
+                            or not self.auth()
+                        ):
+                            return
+                        if guest and not lxc_guest_available():
+                            self._set_scope(False)
+                            return
+                        resolve = (
+                            self.policy.provider_dns
+                            and time.monotonic() < network_sample[1]
+                        )
+
+                    def dns_permitted():
+                        # A previous reader or settings inspection may have
+                        # taken time. Admit each new DNS-capable reader separately.
+                        with self.lock:
+                            return (
+                                generation == self.generation
+                                and self.policy.enabled
+                                and self.policy.provider_dns
+                                and not self.stop.is_set()
+                                and not self.suspended
+                                and self.auth()
+                                and (not guest or lxc_guest_available())
+                                and time.monotonic() < network_sample[1]
+                            )
+
                     bursts = burst_events(
-                        config,
+                        {
+                            **config,
+                            "_security_provider_dns": resolve,
+                            "_dns_permitted": dns_permitted,
+                        },
                         previous.get("network", []),
                         result["network"],
                         result.get("_complete", {}).get("network", False),
@@ -533,6 +575,23 @@ class Monitor:
                 coverage = result.pop("coverage", {})
                 complete = result.pop("_complete", {})
                 references = {}
+                operational = self.socket_health
+                if "network" in due:
+                    prior = self._current_socket_health(started)
+                    operational = None
+                    if (
+                        policy.network_sec
+                        and complete.get("network")
+                        and "network" in result
+                    ):
+                        operational = security_socket_health.sample(
+                            prior, result["network"], started
+                        )
+                        if policy.history_days:
+                            for event in security_socket_health.onsets(
+                                operational, prior
+                            ):
+                                self.store.add(db, "network", event, now)
                 for section, rows in result.items():
                     if section in due:
                         if section == "integrity" and not rows:
@@ -568,6 +627,41 @@ class Monitor:
                                     "INSERT OR REPLACE INTO metadata VALUES(?,?)",
                                     (section, json.dumps(rows)),
                                 )
+                if (
+                    "network" in due
+                    and policy.network_sec
+                    and complete.get("network")
+                    and network_sample
+                ):
+                    security_probe_context.reconcile(
+                        db,
+                        self.inventory.get("network", ()),
+                        result.get("network", ()),
+                        network_sample,
+                        now,
+                        time.monotonic(),
+                    )
+                registrations = self.registrations
+                if "network" in due and registrations:
+                    registrations = security_registration.network_tick(
+                        registrations,
+                        self.inventory.get("network", ()),
+                        result.get("network", ()),
+                        complete.get("network", False),
+                        now,
+                        started,
+                    )
+                if "processes" in due:
+                    registrations = security_registration.reconcile(
+                        db,
+                        registrations,
+                        result,
+                        complete,
+                        config,
+                        managed,
+                        now,
+                        started,
+                    )
                 for event in bursts:
                     if event["rule"] == "provider-pool":
                         if policy.history_days:
@@ -575,8 +669,13 @@ class Monitor:
                     else:
                         self._flag(db, event, now, notices)
                 failures = self._flush(db, notices, policy)
+                if policy.history_days and "network" in result and policy.network_sec:
+                    security_storage.compact(db, now)
+                if policy.history_days:
+                    security_storage.sample_usage(db, self.store.size(db), now)
                 self._expire(db, now, bool(result) or bool(self.queue))
             self._committed(failures)
+            self.socket_health = operational
             if result.get("integrity"):
                 self.collector.committed()
                 self.watch_pending = False
@@ -587,6 +686,7 @@ class Monitor:
                 self.health["skipped"] += 1
             self.reference.update(references)
             self.record_ids = ids
+            self.registrations = registrations
             self.inventory.update(result)
             self.coverage.update(coverage)
             if policy.lxc_guest and not guest:
@@ -728,12 +828,27 @@ class Monitor:
                     previous_id = None
                 seen[key] = self.store.observe(db, section, row, now, previous_id)
             if row.get("rule"):
-                self._flag(
-                    db,
-                    {**row, "evidence_section": section, "evidence_key": key},
-                    now,
-                    notices,
-                )
+                evidence = {**row, "evidence_section": section, "evidence_key": key}
+                self._flag(db, evidence, now, notices)
+                if (
+                    section == "integrity"
+                    and row["rule"] == "controller-package-mismatch"
+                    and row.get("baseline_changed") is True
+                ):
+                    # One observation, two comparisons. Neither rule's exception
+                    # or review state may swallow the other rule's warning.
+                    self._flag(
+                        db,
+                        {
+                            **evidence,
+                            "rule": "executable-integrity",
+                            "severity": "high",
+                            "context": "Controller file differs from both the saved baseline and the local Docker image manifest.",
+                            "remediation": "Verify the saved baseline and expected controller release independently.",
+                        },
+                        now,
+                        notices,
+                    )
             if (
                 section == "network"
                 and prior is None
@@ -778,6 +893,20 @@ class Monitor:
             now=time.monotonic(),
         )
 
+    def _current_socket_health(self, now):
+        network = self.samples.get("network")
+        if (
+            self.policy.enabled
+            and self.policy.network_sec
+            and not self.suspended
+            and not self.stop.is_set()
+            and network
+            and network[2]
+            and now < network[1]
+        ):
+            return self.socket_health
+        return None
+
     def overview(self):
         with self.lock:
             available = lxc_guest_available()
@@ -792,6 +921,9 @@ class Monitor:
                 with self.admission(), self.store.transaction() as db:
                     self._expire(db, int(time.time()))
                     health["size_bytes"] = self.store.size(db)
+                    health["storage"] = security_storage.storage(
+                        db, self.policy, health["size_bytes"], int(time.time())
+                    )
                     counts.update(
                         dict(
                             db.execute(
@@ -828,6 +960,11 @@ class Monitor:
                 lxc_guest_available=available,
                 presets={k: v.model_dump() for k, v in PRESETS.items()},
                 health=health,
+                operational=security_socket_health.report(
+                    self._current_socket_health(time.monotonic())
+                    if health["state"] in {"monitoring", "backoff", "degraded"}
+                    else None
+                ),
                 counts=counts,
                 coverage=(
                     {"scope": "Guest boundary unavailable; refreshing controller scope"}
@@ -934,8 +1071,11 @@ class Monitor:
                 self._clear()
                 self.wake.set()
             elif action == "reset_baseline":
+                db.commit()
+                self.socket_health = None
                 self.inventory.pop("network", None)
                 self.inventory.pop("processes", None)
+                self.registrations.clear()
                 self.due.clear()
                 self.wake.set()
             return {"ok": True}
