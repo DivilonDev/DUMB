@@ -120,7 +120,10 @@ class InstallCacheTests(unittest.TestCase):
 
                 def initialize_with_sidecar():
                     real_initialize()
-                    sidecar.write_bytes(b"transient SQLite sidecar")
+                    self.assertFalse(sidecar.exists())
+                    # Never truncate a SQLite-owned WAL/SHM file: it may be mapped.
+                    with sidecar.open("xb") as handle:
+                        handle.write(b"transient SQLite sidecar")
 
                 def disappear_before_secure(path, user_id, group_id):
                     if Path(path) == sidecar:

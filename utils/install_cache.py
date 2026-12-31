@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Iterable
 
@@ -336,7 +336,11 @@ class InstallCache:
 
     def _initialize_database(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.telemetry_db, timeout=5) as connection:
+        # The connection context commits or rolls back, but does not close it.
+        with (
+            closing(sqlite3.connect(self.telemetry_db, timeout=5)) as connection,
+            connection,
+        ):
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS install_operations (
