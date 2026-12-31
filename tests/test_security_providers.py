@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from utils import security_bursts as bursts
+from utils import security_pool
 from utils import security_provider_probe as probe
 
 
@@ -88,6 +89,23 @@ class Bursts(unittest.TestCase):
         self.assertIn("hostnames", self.event(sample(50))["context"])
         self.assertEqual(self.event(sample(50))["severity"], "medium")
 
+    def test_resolved_pool_is_context_only_and_needs_coherent_counts(self):
+        self.fetch.return_value = [[["192.0.2.1", "192.0.2.2"], 563, 60, 50]]
+        rows = sample(50)
+        rows[-1]["endpoint"] = "192.0.2.2"
+        event = self.event(rows)
+        self.assertEqual(
+            (event["rule"], event["severity"]), ("connection-burst", "medium")
+        )
+        self.assertIn("live counts", event["context"])
+        self.assertNotIn("192.0.2", json.dumps(event))
+        self.assertIn("differ", self.event(sample(51))["context"])
+        self.fetch.return_value.append(["192.0.2.1", 563, 10, 0])
+        self.assertIn("overlap", self.event(rows)["context"])
+        self.fetch.reset_mock()
+        self.event(rows, complete=False)
+        self.fetch.assert_not_called()
+
     def test_zero_to_large_requires_a_previous_observation_of_the_same_subject(self):
         rows = sample(50)
         self.assertEqual(bursts.burst_events(CONFIG, [], rows, True), [])
@@ -122,6 +140,24 @@ class Bursts(unittest.TestCase):
             event = self.event(sample(50))
             self.assertEqual(event["rule"], "connection-burst")
             self.assertNotIn("private details", json.dumps(event))
+
+    def test_reader_diagnostics_are_bounded_and_preserve_the_burst(self):
+        for error, reason in (
+            (subprocess.TimeoutExpired(["private"], 1), "timed out"),
+            (PermissionError("private"), "identity"),
+            (ValueError("private"), "settings"),
+            (OSError("private"), "unavailable"),
+            (subprocess.CalledProcessError(99, ["private"]), "unavailable"),
+        ):
+            with self.subTest(reason=reason):
+                self.fetch.side_effect = error
+                event = self.event(sample(50))
+                self.assertEqual(
+                    (event["rule"], event["severity"]), ("connection-burst", "medium")
+                )
+                self.assertIn(reason, event["context"])
+                self.assertNotIn("private", json.dumps(event))
+                self.assertIn("remediation", event)
 
     def test_guest_generation_is_still_the_burst_subject(self):
         def guest(generation, count):
@@ -175,6 +211,47 @@ class PoolProjection(unittest.TestCase):
                 probe._project(self.settings, self.live, 11000), [[None, 563, 80, 65]]
             )
 
+    def test_only_opted_in_projection_resolves_validated_absolute_names(self):
+        self.provider["hostname"] = "News.example"
+        with patch(
+            "socket.getaddrinfo", return_value=[(0, 0, 0, "", ("192.0.2.1", 0))]
+        ) as lookup:
+            result = probe._project(self.settings, self.live, 11000, resolve=True)
+            self.assertEqual(result, [[["192.0.2.1"], 563, 80, 65]])
+            self.assertEqual(lookup.call_args.args, ("news.example.", None))
+            self.assertNotIn("example", json.dumps(result))
+            lookup.reset_mock()
+            for invalid in (
+                ["localhost"],
+                ["other.local"],
+                ["http://news.example"],
+                ["a.example", "bad name"],
+                ["n.example"] * 9,
+            ):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    probe._resolve(invalid)
+            lookup.assert_not_called()
+
+    def test_reader_does_not_include_names_in_arguments(self):
+        with (
+            patch.object(security_pool.os, "geteuid", return_value=0),
+            patch.object(
+                security_pool.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, b"[]"),
+            ) as invoke,
+        ):
+            with self.assertRaises(PermissionError):
+                security_pool.run_reader(CONFIG, {"names": ["news.example"]})
+            invoke.assert_not_called()
+            security_pool.run_reader(
+                {**CONFIG, "_dns_permitted": lambda: True}, {"names": ["news.example"]}
+            )
+        self.assertNotIn("news.example", str(invoke.call_args.args))
+        self.assertEqual(invoke.call_args.kwargs["env"], {})
+        self.assertEqual(invoke.call_args.kwargs["user"], 1000)
+        self.assertLessEqual(invoke.call_args.kwargs["timeout"], 2)
+
     def test_ambiguous_stale_proxy_or_mismatched_pools_are_not_evidence(self):
         for obj, values in (
             (
@@ -200,11 +277,48 @@ class PoolProjection(unittest.TestCase):
                 ):
                     probe._project(self.settings, self.live, 11000)
 
+    def test_failed_projection_exits_do_not_emit_native_data(self):
+        for target, change, expected in (
+            (self.live, {"at": 1}, "stale"),
+            (self.pool, {"connecting": 1}, "connecting"),
+            (self.provider, {"hostname": "news.example"}, "DNS lookup failed"),
+            (self.settings, {"restart_required": True}, "settings"),
+        ):
+            with (
+                self.subTest(expected=expected),
+                patch.dict(target, change),
+                patch.object(probe.os, "geteuid", return_value=1000),
+                patch.object(probe.os, "getegid", return_value=1000),
+                patch.object(probe.os, "getgroups", return_value=[]),
+                patch.object(probe.time, "time", return_value=11),
+                patch.object(
+                    probe, "_get", side_effect=[self.settings, self.live, self.settings]
+                ),
+                patch.object(
+                    probe.socket, "getaddrinfo", side_effect=OSError("private host")
+                ),
+                patch.object(probe.json, "load", return_value={"resolve": True}),
+                patch.object(probe.json, "dump") as publish,
+            ):
+                code = probe.main()
+                self.assertNotEqual(code, 0)
+                publish.assert_not_called()
+                with patch.object(
+                    security_pool.subprocess,
+                    "run",
+                    side_effect=subprocess.CalledProcessError(int(code), ["private"]),
+                ):
+                    [event] = bursts.burst_events(CONFIG, sample(10), sample(50), True)
+                self.assertIn(expected, event["context"])
+                self.assertEqual(event["rule"], "connection-burst")
+                self.assertNotIn("private", json.dumps(event))
+                self.assertNotIn("news.example", json.dumps(event))
+
     def test_reader_runs_without_controller_environment_or_secrets_in_arguments(self):
         with (
-            patch.object(bursts.os, "geteuid", return_value=0),
+            patch.object(security_pool.os, "geteuid", return_value=0),
             patch.object(
-                bursts.subprocess,
+                security_pool.subprocess,
                 "run",
                 return_value=subprocess.CompletedProcess([], 0, b"[]"),
             ) as invoke,
@@ -228,11 +342,11 @@ class PoolProjection(unittest.TestCase):
 
     def test_unprivileged_reader_requires_exact_service_identity(self):
         with (
-            patch.object(bursts.os, "geteuid", return_value=1000),
-            patch.object(bursts.os, "getegid", return_value=1000),
-            patch.object(bursts.os, "getgroups", return_value=[]),
+            patch.object(security_pool.os, "geteuid", return_value=1000),
+            patch.object(security_pool.os, "getegid", return_value=1000),
+            patch.object(security_pool.os, "getgroups", return_value=[]),
             patch.object(
-                bursts.subprocess,
+                security_pool.subprocess,
                 "run",
                 return_value=subprocess.CompletedProcess([], 0, b"[]"),
             ) as invoke,

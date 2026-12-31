@@ -13,6 +13,7 @@ from utils.dependencies import (
     resolve_path,
     get_optional_current_user,
 )
+from utils.altmount_yaml import altmount_yaml_parser
 from utils.config_loader import CONFIG_MANAGER, find_service_config
 from utils.security_audit import annotate
 from utils.config_write_lock import CONFIGURATION_WRITE_LOCK
@@ -32,7 +33,8 @@ from utils.traefik_setup import (
 )
 from jsonschema import validate, ValidationError
 from ruamel.yaml import YAML
-import os, json, configparser, xmltodict, ast, re, stat, tempfile
+import os, json, configparser, xmltodict, ast, re, io
+from utils.managed_config_files import config_writer, read_config, write_config
 
 
 def _worker(function):
@@ -104,13 +106,11 @@ def validate_file_path(file_path):
 
 def write_to_file(file_path, content):
     try:
-        with open(file_path, "w") as file:
+        with config_writer(file_path) as file:
             if isinstance(content, str):
                 file.write(content)
             elif isinstance(content, list):
                 file.writelines(content)
-            file.flush()
-            os.fsync(file.fileno())
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Failed to write to file {file_path}: {e}"
@@ -570,23 +570,24 @@ def _preserve_redacted_qbittorrent_secret(
     return safe_updates
 
 
-def load_config_file(config_path):
-    yaml = YAML(typ="safe")
+def _service_yaml_reader(service_key):
+    return altmount_yaml_parser() if service_key == "altmount" else YAML(typ="safe")
+
+
+def load_config_file(config_path, *, service_key=None):
     raw_config = None
     config_data = None
     config_format = None
 
     try:
         if config_path.suffix == ".json":
-            with config_path.open("r") as file:
-                raw_config = file.read()
-                config_data = json.loads(raw_config)
-                config_format = "json"
+            raw_config = read_config(config_path).decode("utf-8")
+            config_data = json.loads(raw_config)
+            config_format = "json"
         elif config_path.suffix in [".yaml", ".yml"]:
-            with config_path.open("r") as file:
-                raw_config = file.read()
-                config_data = yaml.load(raw_config)
-                config_format = "yaml"
+            raw_config = read_config(config_path).decode("utf-8")
+            config_data = _service_yaml_reader(service_key).load(raw_config)
+            config_format = "yaml"
         elif config_path.suffix in [".conf", ".config"]:
             if "postgresql" in config_path.name.lower():
                 lines, config_data = parse_postgresql_conf(config_path)
@@ -600,14 +601,12 @@ def load_config_file(config_path):
             config_format = "ini"
         elif config_path.suffix == ".py":
             config_data = parse_python_config(config_path)
-            with open(config_path, "r") as file:
-                raw_config = file.read()
-                config_format = "python"
+            raw_config = read_config(config_path).decode("utf-8")
+            config_format = "python"
         elif config_path.suffix == ".xml":
-            with config_path.open("r", encoding="utf-8") as file:
-                raw_config = file.read()
-                config_data = xmltodict.parse(raw_config)
-                config_format = "xml"
+            raw_config = read_config(config_path).decode("utf-8")
+            config_data = xmltodict.parse(raw_config)
+            config_format = "xml"
         else:
             raise HTTPException(
                 status_code=400,
@@ -621,9 +620,10 @@ def load_config_file(config_path):
     return raw_config, config_data, config_format
 
 
-def save_config_file(config_path, config_data, config_format, updates=None):
+def save_config_file(
+    config_path, config_data, config_format, updates=None, *, service_key=None
+):
     yaml = YAML(typ="rt")
-    safe_yaml = YAML(typ="safe")
     try:
         if updates and config_format == "xml" and isinstance(updates, str):
             try:
@@ -662,7 +662,7 @@ def save_config_file(config_path, config_data, config_format, updates=None):
                     config_data.update(updates)
             elif isinstance(updates, str):
                 if config_format == "yaml":
-                    updates_dict = safe_yaml.load(updates)
+                    updates_dict = _service_yaml_reader(service_key).load(updates)
                     config_data.update(updates_dict)
                 elif config_format == "json":
                     updates_dict = json.loads(updates)
@@ -690,7 +690,7 @@ def save_config_file(config_path, config_data, config_format, updates=None):
         elif config_format == "yaml":
             yaml.indent(mapping=2, sequence=4, offset=2)
             yaml.preserve_quotes = True
-            with open(config_path, "w") as file:
+            with config_writer(config_path) as file:
                 yaml.dump(config_data, file)
         elif config_format == "postgresql":
             write_postgresql_conf(config_path, config_data)
@@ -701,8 +701,7 @@ def save_config_file(config_path, config_data, config_format, updates=None):
         elif config_format == "xml":
             existing_xml = ""
             if config_path.exists():
-                with open(config_path, "r", encoding="utf-8") as file:
-                    existing_xml = file.read()
+                existing_xml = read_config(config_path).decode("utf-8")
             existing_has_decl = existing_xml.lstrip().startswith("<?xml")
             indent_str = None
             for line in existing_xml.splitlines():
@@ -918,52 +917,10 @@ def _validate_postgresql_conf_text(content):
             ) from error
 
 
-def _atomic_write_postgresql_conf(file_path, content):
-    target = os.path.realpath(os.fspath(file_path))
-    existing = os.stat(target, follow_symlinks=False)
-    directory = os.path.dirname(target)
-    descriptor, temporary = tempfile.mkstemp(
-        dir=directory, prefix=f".{os.path.basename(target)}.", suffix=".tmp"
-    )
-    try:
-        os.fchmod(descriptor, stat.S_IMODE(existing.st_mode))
-        temporary_stat = os.fstat(descriptor)
-        if (temporary_stat.st_uid, temporary_stat.st_gid) != (
-            existing.st_uid,
-            existing.st_gid,
-        ):
-            os.fchown(descriptor, existing.st_uid, existing.st_gid)
-        with os.fdopen(descriptor, "w", newline="") as file:
-            descriptor = -1
-            file.write(content)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, target)
-        temporary = None
-        try:
-            directory_descriptor = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
-        except OSError:
-            # Some network/FUSE filesystems do not support directory fsync.
-            # The file itself is already flushed and atomically replaced.
-            pass
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        if temporary is not None:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
-
-
 def parse_postgresql_conf(file_path):
     config = {}
     lines = []
-    with open(file_path, "r", newline="") as file:
+    with io.StringIO(read_config(file_path).decode("utf-8"), newline="") as file:
         for number, line in enumerate(file, start=1):
             lines.append(line)
             try:
@@ -983,12 +940,12 @@ def write_postgresql_conf(file_path, updates):
     validate_file_path(file_path)
 
     try:
-        with open(file_path, "r", newline="") as file:
+        with io.StringIO(read_config(file_path).decode("utf-8"), newline="") as file:
             lines = file.readlines()
 
         if isinstance(updates, str):
             _validate_postgresql_conf_text(updates)
-            _atomic_write_postgresql_conf(file_path, updates)
+            write_config(file_path, updates)
             return
 
         elif isinstance(updates, dict):
@@ -1026,7 +983,7 @@ def write_postgresql_conf(file_path, updates):
 
         content = "".join(lines)
         _validate_postgresql_conf_text(content)
-        _atomic_write_postgresql_conf(file_path, content)
+        write_config(file_path, content)
 
     except HTTPException:
         raise
@@ -1042,13 +999,11 @@ def write_postgresql_conf(file_path, updates):
 
 def parse_rclone_config(file_path):
     parser = configparser.ConfigParser()
-    parser.read(file_path)
+    raw_text = read_config(file_path).decode("utf-8")
+    parser.read_string(raw_text)
     config_data = {
         section: dict(parser.items(section)) for section in parser.sections()
     }
-
-    with open(file_path, "r") as file:
-        raw_text = file.read()
 
     return config_data, raw_text
 
@@ -1070,20 +1025,18 @@ def write_rclone_config(file_path, config_data):
             for key, value in values.items():
                 parser[section][key] = str(value)
 
-    with open(file_path, "w") as file:
+    with config_writer(file_path) as file:
         parser.write(file)
 
 
 def parse_ini_config(file_path):
     parser = configparser.ConfigParser(interpolation=None)
     parser.optionxform = str
-    parser.read(file_path)
+    raw_text = read_config(file_path).decode("utf-8")
+    parser.read_string(raw_text)
     config_data = {
         section: dict(parser.items(section, raw=True)) for section in parser.sections()
     }
-
-    with open(file_path, "r") as file:
-        raw_text = file.read()
 
     return config_data, raw_text
 
@@ -1105,13 +1058,12 @@ def write_ini_config(file_path, config_data):
             for key, value in values.items():
                 parser[section][key] = str(value)
 
-    with open(file_path, "w") as file:
+    with config_writer(file_path) as file:
         parser.write(file)
 
 
 def parse_python_config(file_path):
-    with open(file_path, "r") as file:
-        tree = ast.parse(file.read(), filename=str(file_path))
+    tree = ast.parse(read_config(file_path).decode("utf-8"), filename=str(file_path))
 
     parsed = {}
     for node in tree.body:
@@ -1133,7 +1085,7 @@ def write_python_config(file_path, config_data):
     if isinstance(config_data, str):
         config_data = ast.literal_eval(config_data)
 
-    with open(file_path, "w") as file:
+    with config_writer(file_path) as file:
         for key, value in config_data.items():
             if isinstance(value, str):
                 file.write(f'{key} = "{value}"\n')
@@ -1761,8 +1713,8 @@ def handle_service_config(
     if not config_path.exists():
         raise HTTPException(status_code=404, detail="Config file not found.")
 
+    config_key = str(service_path or "").split(".", 1)[0].strip().lower()
     if updates:
-        config_key = str(service_path or "").split(".", 1)[0].strip().lower()
         guarded_service = config_key in {"infinidysk", "postgres"}
         with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
             namespace_blocked = infinidysk_namespace_migration_active()
@@ -1780,10 +1732,18 @@ def handle_service_config(
                         "database migration."
                     ),
                 )
-            raw_config, config_data, config_format = load_config_file(config_path)
+            raw_config, config_data, config_format = load_config_file(
+                config_path, service_key=config_key
+            )
             before_service_file = copy.deepcopy(config_data)
             try:
-                save_config_file(config_path, config_data, config_format, updates)
+                save_config_file(
+                    config_path,
+                    config_data,
+                    config_format,
+                    updates,
+                    service_key=config_key,
+                )
             except HTTPException:
                 logger.error("Failed to validate service config update.")
                 raise
@@ -1795,7 +1755,9 @@ def handle_service_config(
 
         logger.info(f"Config for {service_name} updated successfully.")
         try:
-            _, after_service_file, _ = load_config_file(config_path)
+            _, after_service_file, _ = load_config_file(
+                config_path, service_key=config_key
+            )
         except Exception:
             after_service_file = config_data
         record_config_change(
@@ -1812,7 +1774,9 @@ def handle_service_config(
             "service_path": service_path,
         }
 
-    raw_config, config_data, config_format = load_config_file(config_path)
+    raw_config, config_data, config_format = load_config_file(
+        config_path, service_key=config_key
+    )
     logger.info(f"Config for {service_name} retrieved successfully.")
     return {
         "service": service_name,

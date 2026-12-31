@@ -5,14 +5,35 @@ and no redirects. The only output is numeric endpoints (never hostnames), port,
 limit and pool size. Neither credentials nor native response bodies leave here.
 """
 
+from enum import IntEnum
 import http.client
 import ipaddress
 import json
 import os
+import re
+import socket
 from pathlib import Path
 import stat
 import sys
 import time
+
+
+class ProbeStatus(IntEnum):
+    """Only these fixed exit codes cross the reader boundary on failure."""
+
+    UNAVAILABLE = 1
+    SETTINGS = 20
+    IDENTITY = 21
+    STALE = 22
+    CONNECTING = 23
+    DNS = 24
+    TIMEOUT = 25
+
+
+class _ProbeFailure(ValueError):
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
 
 
 def _key(directory):
@@ -105,7 +126,7 @@ def _get(request, path):
         )
         response = connection.getresponse()
         if response.status != 200:
-            raise ValueError
+            raise _ProbeFailure(ProbeStatus.UNAVAILABLE)
         data = response.read(262145)
         if len(data) > 262144:
             raise ValueError
@@ -114,7 +135,48 @@ def _get(request, path):
         connection.close()
 
 
-def _project(config, live, now):
+def _resolve(names):
+    """Use only absolute DNS names from verified settings, never observed peers."""
+    if not isinstance(names, list) or not 1 <= len(names) <= 8:
+        raise ValueError
+    canonical = []
+    for name in names:
+        if not isinstance(name, str) or not name.isascii():
+            raise ValueError
+        host = name.removesuffix(".").lower()
+        labels = host.split(".")
+        if (
+            len(host) > 253
+            or len(labels) < 2
+            or not labels[-1].isalpha()
+            or labels[-1] in {"local", "localhost", "onion", "arpa"}
+            or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                for part in labels
+            )
+        ):
+            raise ValueError
+        canonical.append(host + ".")
+    answers = {}
+    for host in dict.fromkeys(canonical):
+        try:
+            addresses = sorted(
+                {
+                    str(ipaddress.ip_address(item[4][0]))
+                    for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+                }
+            )
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, IndexError, TypeError):
+            raise _ProbeFailure(ProbeStatus.DNS) from None
+        if not 1 <= len(addresses) <= 32:
+            raise _ProbeFailure(ProbeStatus.DNS)
+        answers[host] = addresses
+    return [answers[name] for name in canonical]
+
+
+def _project(config, live, now, *, resolve=False):
     # An optional enrichment is never evidence if the native service
     # cannot positively identify a fresh, coherent set of provider pools.
     settings = config["settings"]
@@ -125,7 +187,7 @@ def _project(config, live, now):
         raise ValueError
     at = live["at"]
     if type(at) is not int or not 0 <= now - at <= 6000:
-        raise ValueError
+        raise _ProbeFailure(ProbeStatus.STALE)
     providers = settings["providers"]
     pools = live["providers"]
     if (
@@ -138,6 +200,7 @@ def _project(config, live, now):
     if len(by_id) != len(pools):
         raise ValueError
     result = []
+    names = {}
     for provider in providers:
         if provider["enabled"] is False:
             continue
@@ -159,36 +222,60 @@ def _project(config, live, now):
             or type(count) is not int
             or not 0 <= count <= limit
             or type(pool["connecting"]) is not int
-            or pool["connecting"] != 0
+            or pool["connecting"] < 0
         ):
             raise ValueError
+        if pool["connecting"]:
+            raise _ProbeFailure(ProbeStatus.CONNECTING)
         host = provider["hostname"]
         if not isinstance(host, str) or not host or "%" in host:
             raise ValueError
         try:
             address = str(ipaddress.ip_address(host))
         except ValueError:
-            address = None  # No forward or reverse DNS from monitoring.
+            address = None
+            if resolve:
+                names[len(result)] = host
         result.append([address, port, limit, count])
     if by_id or not result:
         raise ValueError
+    if names:
+        for index, addresses in zip(names, _resolve(list(names.values())), strict=True):
+            result[index][0] = addresses
     return result
 
 
 def project(request):
     if not os.geteuid() or not os.getegid() or os.getgroups():
         raise PermissionError
+    if set(request) == {"names"}:
+        return _resolve(request["names"])
     first = _get(request, "/api/v1/settings")
     live = _get(request, "/api/v1/live")
     last = _get(request, "/api/v1/settings")
     if not first["revision"] or first["revision"] != last["revision"]:
-        raise ValueError
-    return _project(last, live, int(time.time() * 1000))
+        raise _ProbeFailure(ProbeStatus.STALE)
+    return _project(
+        last, live, int(time.time() * 1000), resolve=request.get("resolve") is True
+    )
+
+
+def main():
+    """Never transmit upstream responses, exception text, paths or auth material."""
+    try:
+        json.dump(project(json.load(sys.stdin)), sys.stdout)
+        return 0
+    except _ProbeFailure as error:
+        return error.status
+    except TimeoutError:
+        return ProbeStatus.TIMEOUT
+    except PermissionError:
+        return ProbeStatus.IDENTITY
+    except (ValueError, KeyError, TypeError):
+        return ProbeStatus.SETTINGS
+    except Exception:
+        return ProbeStatus.UNAVAILABLE
 
 
 if __name__ == "__main__":
-    try:
-        json.dump(project(json.load(sys.stdin)), sys.stdout)
-    except Exception:
-        # No exceptions containing upstream responses, paths or auth material.
-        sys.exit(1)
+    sys.exit(main())

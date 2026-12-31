@@ -1,4 +1,5 @@
 from utils.lifecycle_guard import reserve_action, refused
+from dataclasses import dataclass
 from functools import wraps
 import json
 from fastapi import APIRouter, HTTPException, Depends, Query, Request, Response
@@ -36,6 +37,7 @@ from utils.cli_debrid_runtime import (
 from utils.security_audit import annotate
 from utils.cli_source_capabilities import cli_mount_backend, cli_source_capability
 from utils.infinidysk_v2_support import versioned_capabilities, validate_candidate
+from utils.infinidysk_v2_ports import listener_fields, reserve_listener_ports
 from utils.project_metadata import get_project_version
 from utils.notice_identity import update_notice_preference_key
 from utils.cleanuparr_native_signin_preferences import native_signin_notice_subject
@@ -125,6 +127,9 @@ class UpdateInstallRequest(BaseModel):
     allow_override: Optional[bool] = False
     target: Optional[str] = None
     protection_override: Optional[str] = None
+    confirm_major_version: Optional[str] = Field(
+        default=None, min_length=1, max_length=160
+    )
 
 
 class RescheduleAutoUpdateRequest(BaseModel):
@@ -997,7 +1002,7 @@ Documentation: https://unpackerr.zip/docs/install/configuration/""",
 Chaptarr
 - Optional audiobook and ebook library automation, complementing Audiobookshelf playback.
 - Builds official release, branch or commit sources into a managed runtime.
-- Configure authentication, library roots, indexers, download clients and Audiobookshelf connections in Chaptarr. Existing streaming connections are unchanged.
+- Leave the core service blank for manual setup, or select one for guided download, library, Prowlarr and Audiobookshelf connections. Configure authentication in Chaptarr.
 
 Documentation: https://dumbarr.com/dev/services/optional/chaptarr""",
     "sabnzbd": """\
@@ -1260,12 +1265,34 @@ def _basic_service_fields(
             )
             or (service_key == "kavita" and key in {"runtime_dir", "data_dir"})
             or (service_key in {"silo", "sabnzbd", "chaptarr"} and key == "config_dir")
+            or (
+                service_key == "chaptarr"
+                and key
+                in {
+                    "core_service",
+                    "audiobook_category",
+                    "ebook_category",
+                    "audiobook_root",
+                    "ebook_root",
+                    "use_audiobookshelf",
+                    "use_prowlarr",
+                }
+            )
         )
         and key not in hidden_fields
     }
 
 
 def _service_option_choices(service_key, config):
+    if service_key == "chaptarr":
+        return {
+            "core_service": [
+                {"value": "", "label": "Manual configuration"},
+                {"value": "decypharr", "label": "Decypharr"},
+                {"value": "infinidysk", "label": "InfiniDysk"},
+                {"value": "altmount", "label": "AltMount"},
+            ]
+        }
     if service_key != "cli_debrid":
         return {}
     mode = cli_source_capability(config)["battery_mode"]
@@ -1485,43 +1512,234 @@ def disconnect_external_arr_service(
     return response
 
 
-def _dependency_graph_for_inventory(
-    process_name: str,
-    scope: str,
-    api_state,
-    *,
-    process_entries: list[dict] | None = None,
-    conditional_deps: dict[str, set[str]] | None = None,
-    statuses: dict[str, str] | None = None,
-    include_process_configs: bool = True,
+@process_router.get("/dependency-graph")
+def dependency_graph(
+    process_name: str = Query(..., description="The process name to analyze"),
+    scope: str = Query(
+        "runtime",
+        description="Graph detail scope: runtime (hard runtime + hard configured) or all (includes soft linkage).",
+    ),
+    api_state=Depends(get_api_state),
+    logger=Depends(get_logger),
+    current_user: str = Depends(get_optional_current_user),
 ):
-    try:
-        target_name = str(process_name or "").strip()
-        if not target_name:
-            raise HTTPException(status_code=400, detail="process_name is required")
-        scope_mode = str(scope or "runtime").strip().lower()
-        if scope_mode not in {"runtime", "all"}:
-            raise HTTPException(
-                status_code=400, detail="scope must be 'runtime' or 'all'"
-            )
+    name = str(process_name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="process_name is required")
+    mode = _dependency_scope(scope)
+    graph = _DependencyGraph(
+        _collect_process_entries(include_versions=False), api_state
+    )
+    target = graph.by_process_name.get(_normalize_dep_token(name))
+    if not target:
+        raise HTTPException(status_code=404, detail="Process not found")
+    return graph.resolve(target, mode)
 
-        processes = (
-            _collect_process_entries(include_versions=False)
-            if process_entries is None
-            else process_entries
+
+def _dependency_scope(scope: str) -> str:
+    mode = str(scope or "runtime").strip().lower()
+    if mode not in {"runtime", "all"}:
+        raise HTTPException(status_code=400, detail="scope must be 'runtime' or 'all'")
+    return mode
+
+
+AGGREGATE_GRAPH_MAX_PROCESSES = 128
+AGGREGATE_GRAPH_MAX_EDGES = 4096
+AGGREGATE_GRAPH_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _graph_limit():
+    raise HTTPException(
+        status_code=413, detail="Dependency graph exceeds the supported size"
+    )
+
+
+def _graph_strength(signals):
+    strengths = {DEPENDENCY_SIGNAL_STRENGTH.get(s, "hard_configured") for s in signals}
+    if "hard_runtime" in strengths:
+        return "hard_runtime"
+    if "hard_configured" in strengths:
+        return "hard_configured"
+    return "soft_linkage"
+
+
+def _graph_display_text(value):
+    # The built-in provider names include "w/ RealDebrid". Do not return
+    # connection strings, filesystem paths or arbitrary nested values as labels.
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 256
+        and value == value.strip()
+        and any(c.isalnum() for c in value)
+        and not re.search(r"\w\.[A-Za-z]", value)
+        and re.fullmatch(r"[\w .()+,'&\[\]-]+", value.replace(" w/ ", " ")) is not None
+        and not re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", value)
+    )
+
+
+def _graph_node(row):
+    name = row["process_name"]
+    label = row.get("label")
+    key = row.get("key")
+    state = row.get("state")
+    return {
+        "id": name,
+        "process_name": name,
+        "label": label if _graph_display_text(label) else name,
+        "key": (
+            key
+            if isinstance(key, str) and re.fullmatch(r"[a-z0-9_-]{1,128}", key)
+            else ""
+        ),
+        "state": (
+            state
+            if state
+            in {
+                "running",
+                "idle",
+                "stopped",
+                "disabled",
+                "starting",
+                "unhealthy",
+                "degraded",
+            }
+            else "unknown"
+        ),
+    }
+
+
+@process_router.get("/dependency-graph/aggregate")
+def aggregate_dependency_graph(
+    scope: str = "runtime",
+    include_disabled: str = "false",
+    api_state=Depends(get_api_state),
+    current_user: str = Depends(get_optional_current_user),
+):
+    """Return the bounded union of per-process links, not the detailed process records."""
+    if not scope.strip():
+        raise HTTPException(status_code=400, detail="scope must be 'runtime' or 'all'")
+    mode = _dependency_scope(scope)
+    # Keep invalid query values out of the default validation error body.
+    disabled = str(include_disabled).lower()
+    if disabled not in {"true", "false"}:
+        raise HTTPException(
+            status_code=422, detail="include_disabled must be true or false"
         )
-        conditional_deps = (
-            build_conditional_dependency_map(
-                lambda key: CONFIG_MANAGER.config.get(key, {})
+    try:
+        processes = _collect_process_entries(include_versions=False)
+        # Even excluded services participate in reverse lookups. Check the whole
+        # inventory before status reads, conditional discovery or graph expansion.
+        if len(processes) > AGGREGATE_GRAPH_MAX_PROCESSES:
+            _graph_limit()
+        names = set()
+        for entry in processes:
+            name = entry.get("process_name")
+            if not _graph_display_text(name) or name in names:
+                raise HTTPException(
+                    status_code=409, detail="Invalid or ambiguous process identity"
+                )
+            names.add(name)
+
+        graph = _DependencyGraph(processes, api_state)
+        nodes = {}
+        signals_by_pair = {}
+        results = []
+        for target in processes:
+            if disabled == "false" and str(target.get("enabled")).lower() != "true":
+                continue
+            name = target["process_name"]
+            try:
+                # Only the aggregate protocol has a per-target failure state.
+                # Legacy /all keeps the other valid links for this target.
+                if graph.references[id(target)].wait_mounts is None:
+                    raise ValueError("Invalid mount dependencies")
+                part = graph.resolve(target, mode, compact=True)
+            except HTTPException:
+                raise
+            except Exception:
+                # One target's resolution failure is not an empty graph. Never
+                # include exception text, service configuration or wait values.
+                results.append({"process_name": name, "status": "failed"})
+                continue
+            results.append({"process_name": name, "status": "ok"})
+            for node in part["nodes"]:
+                node_name = node["process_name"]
+                if node_name in names and node_name not in nodes:
+                    nodes[node_name] = _graph_node(node)
+            for edge in part["edges"]:
+                pair = edge["source"], edge["target"]
+                if pair[0] == pair[1] or pair[0] not in names or pair[1] not in names:
+                    continue
+                signals = signals_by_pair.setdefault(pair, set())
+                if len(signals_by_pair) > AGGREGATE_GRAPH_MAX_EDGES:
+                    _graph_limit()
+                signals.update(
+                    s for s in edge["signals"] if s in DEPENDENCY_SIGNAL_STRENGTH
+                )
+
+        edges = []
+        for (source, target_name), signals in sorted(signals_by_pair.items()):
+            strength = _graph_strength(signals)
+            edges.append(
+                {
+                    "source": source,
+                    "target": target_name,
+                    "signals": sorted(signals),
+                    "strength": strength,
+                    "classification": (
+                        "linkage" if strength == "soft_linkage" else "hard"
+                    ),
+                }
             )
-            if conditional_deps is None
-            else conditional_deps
+        response = JSONResponse(
+            {
+                "scope": mode,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "nodes": sorted(nodes.values(), key=lambda node: node["label"]),
+                "edges": edges,
+                "results": results,
+            }
+        )
+        if len(response.body) > AGGREGATE_GRAPH_MAX_BYTES:
+            _graph_limit()
+        return response
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=500, detail="Dependency graph unavailable"
+        ) from None
+
+
+@dataclass
+class _GraphReferences:
+    core: dict[str, dict]
+    wait_url: dict[str, dict]
+    wait_dir: dict[str, dict]
+    ports: set[int]
+    mounts: set[str]
+    wait_ports: list[int]
+    wait_mounts: list[str] | None
+    wait_dirs: list[str]
+    providers: list[tuple[dict, str]]
+    conditional: dict[str, set[str]]
+
+
+class _DependencyGraph:
+    """Request-local indexes shared by the detailed and aggregate graph reads."""
+
+    def __init__(self, processes, api_state):
+        self.processes = processes
+        conditional_deps = build_conditional_dependency_map(
+            lambda key: CONFIG_MANAGER.config.get(key, {})
         )
         by_process_name: dict[str, dict] = {}
         by_config_key: dict[str, list[dict]] = {}
         port_to_entries: dict[int, list[dict]] = {}
         mount_to_entries: dict[str, list[dict]] = {}
-        status_by_process: dict[str, str] = dict(statuses or {})
+        status_by_process: dict[str, str] = {}
+        ports = {}
+        mounts = {}
 
         for entry in processes:
             proc_name = str(entry.get("process_name") or "").strip()
@@ -1535,42 +1753,27 @@ def _dependency_graph_for_inventory(
             if config_key:
                 by_config_key.setdefault(config_key, []).append(entry)
 
-            if proc_name not in status_by_process:
-                status_by_process[proc_name] = str(
-                    api_state.get_status(proc_name) if api_state else "unknown"
-                ).lower()
-            for port in _dep_process_ports(entry):
+            status_by_process[proc_name] = str(
+                api_state.get_status(proc_name) if api_state else "unknown"
+            ).lower()
+            ports[id(entry)] = set(_dep_process_ports(entry))
+            mounts[id(entry)] = set(_dep_process_mount_points(entry))
+            for port in sorted(ports[id(entry)]):
                 port_to_entries.setdefault(port, []).append(entry)
-            for mount_path in _dep_process_mount_points(entry):
+            for mount_path in sorted(mounts[id(entry)]):
                 mount_to_entries.setdefault(mount_path, []).append(entry)
 
-        target = by_process_name.get(_normalize_dep_token(target_name))
-        if not target:
-            raise HTTPException(status_code=404, detail="Process not found")
-
-        target_proc_name = str(target.get("process_name") or "")
-        target_key = _normalize_dep_token(target.get("config_key") or "")
-        target_config = (
-            target.get("config") if isinstance(target.get("config"), dict) else {}
-        )
-        instance_conditional_deps = filter_conditional_deps_for_instance(
-            conditional_deps, target_key, target_config
-        )
-        target_core_refs = _dep_extract_refs_from_config(target_config)
-        target_primary_core = target_core_refs[0] if target_core_refs else ""
-        core_entry = {
-            "key": target_key,
-            "name": CORE_SERVICE_NAMES.get(target_key)
-            or target.get("name")
-            or target_proc_name,
-            "dependencies": _effective_core_dependencies(target_key, target_config),
-        }
+        self.by_process_name = by_process_name
+        self.by_config_key = by_config_key
+        self.status_by_process = status_by_process
+        self.conditional_deps = conditional_deps
+        self.port_to_entries = port_to_entries
+        self.mount_to_entries = mount_to_entries
 
         def resolve_ref_entries(
             refs: list[str], source_core_refs: list[str]
-        ) -> list[dict]:
-            resolved: list[dict] = []
-            seen: set[str] = set()
+        ) -> dict[str, dict]:
+            resolved = {}
             core_ref_set = {
                 _normalize_dep_token(entry)
                 for entry in (source_core_refs or [])
@@ -1579,10 +1782,8 @@ def _dependency_graph_for_inventory(
 
             def add_entry(entry: dict):
                 proc_name = str(entry.get("process_name") or "")
-                if not proc_name or proc_name in seen:
-                    return
-                seen.add(proc_name)
-                resolved.append(entry)
+                if proc_name:
+                    resolved.setdefault(proc_name, entry)
 
             for ref in refs:
                 normalized_ref = _normalize_dep_token(ref)
@@ -1650,17 +1851,63 @@ def _dependency_graph_for_inventory(
 
             return results
 
-        source_core_refs = sorted(
-            set(_dep_extract_refs_from_config(target_config) + [target_key])
-        )
+        # Resolve each candidate's input once. Both directions use these
+        # same entries, but incoming links retain their original signal priority.
+        # The legacy route permits repeated display names. Index the live
+        # inventory records themselves, not their potentially ambiguous labels.
+        self.references: dict[int, _GraphReferences] = {}
+        for entry in processes:
+            name = str(entry.get("process_name") or "").strip()
+            if not name:
+                continue
+            config = (
+                entry.get("config") if isinstance(entry.get("config"), dict) else {}
+            )
+            key = _normalize_dep_token(entry.get("config_key"))
+            core_refs = _dep_extract_refs_from_config(config)
+            refs = sorted(set(core_refs + [key]))
 
-        outgoing_core_entries = resolve_ref_entries(source_core_refs, source_core_refs)
-        outgoing_wait_url_entries = resolve_ref_entries(
-            _dep_extract_wait_refs(target_config.get("wait_for_url")), source_core_refs
+            self.references[id(entry)] = _GraphReferences(
+                core=resolve_ref_entries(refs, refs),
+                wait_url=resolve_ref_entries(
+                    _dep_extract_wait_refs(config.get("wait_for_url")), refs
+                ),
+                wait_dir=resolve_ref_entries(
+                    _dep_extract_wait_refs(config.get("wait_for_dir")), refs
+                ),
+                ports=ports[id(entry)],
+                mounts=mounts[id(entry)],
+                wait_ports=_dep_extract_wait_ports(config.get("wait_for_url")),
+                wait_mounts=_dep_wait_mounts(config.get("wait_for_mounts")),
+                wait_dirs=_dep_extract_wait_dirs(config.get("wait_for_dir")),
+                providers=resolve_rclone_provider_entries(
+                    entry, config, core_refs[0] if core_refs else ""
+                ),
+                conditional=filter_conditional_deps_for_instance(
+                    conditional_deps, key, config
+                ),
+            )
+
+    def resolve(self, target, scope_mode, *, compact=False):
+        processes = self.processes
+        by_config_key = self.by_config_key
+        status_by_process = self.status_by_process
+        conditional_deps = self.conditional_deps
+        links = self.references[id(target)]
+        target_proc_name = str(target.get("process_name") or "")
+        target_key = _normalize_dep_token(target.get("config_key") or "")
+        target_config = (
+            target.get("config") if isinstance(target.get("config"), dict) else {}
         )
-        outgoing_wait_dir_entries = resolve_ref_entries(
-            _dep_extract_wait_refs(target_config.get("wait_for_dir")), source_core_refs
-        )
+        instance_conditional_deps = links.conditional
+        core_entry = {
+            "key": target_key,
+            "name": CORE_SERVICE_NAMES.get(target_key)
+            or target.get("name")
+            or target_proc_name,
+            "dependencies": _effective_core_dependencies(target_key, target_config),
+        }
+
         outgoing_reasons: dict[str, set[str]] = {}
         incoming_reasons: dict[str, set[str]] = {}
         outgoing_map: dict[str, dict] = {}
@@ -1679,21 +1926,20 @@ def _dependency_graph_for_inventory(
             incoming_reasons.setdefault(proc_name, set()).add(reason)
             incoming_map[proc_name] = entry
 
-        for entry in outgoing_core_entries:
+        for entry in links.core.values():
             add_outgoing(entry, "core_service_fields")
-        for entry in outgoing_wait_url_entries:
+        for entry in links.wait_url.values():
             add_outgoing(entry, "wait_for_url")
-        for entry in outgoing_wait_dir_entries:
+        for entry in links.wait_dir.values():
             add_outgoing(entry, "wait_for_dir")
-        for port in _dep_extract_wait_ports(target_config.get("wait_for_url")):
-            for candidate in port_to_entries.get(port, []):
+        for port in links.wait_ports:
+            for candidate in self.port_to_entries.get(port, []):
                 add_outgoing(candidate, "wait_for_url")
 
-        for raw_mount in target_config.get("wait_for_mounts") or []:
-            wait_mount = _dep_norm_path(raw_mount)
+        for wait_mount in links.wait_mounts or ():
             if not wait_mount:
                 continue
-            for mount_path, candidates in mount_to_entries.items():
+            for mount_path, candidates in self.mount_to_entries.items():
                 if not mount_path:
                     continue
                 if wait_mount == mount_path or wait_mount.startswith(mount_path + "/"):
@@ -1702,8 +1948,8 @@ def _dependency_graph_for_inventory(
                 elif mount_path.startswith(wait_mount + "/"):
                     for candidate in candidates:
                         add_outgoing(candidate, "wait_for_mounts")
-        for wait_dir in _dep_extract_wait_dirs(target_config.get("wait_for_dir")):
-            for mount_path, candidates in mount_to_entries.items():
+        for wait_dir in links.wait_dirs:
+            for mount_path, candidates in self.mount_to_entries.items():
                 if not mount_path:
                     continue
                 if wait_dir == mount_path or wait_dir.startswith(mount_path + "/"):
@@ -1712,9 +1958,7 @@ def _dependency_graph_for_inventory(
                 elif mount_path.startswith(wait_dir + "/"):
                     for candidate in candidates:
                         add_outgoing(candidate, "wait_for_dir")
-        for provider_entry, provider_reason in resolve_rclone_provider_entries(
-            target, target_config, target_primary_core
-        ):
+        for provider_entry, provider_reason in links.providers:
             add_outgoing(provider_entry, provider_reason)
         for dep_key in NON_CORE_HARD_DEPENDENCIES.get(target_key, []):
             for dep_entry in by_config_key.get(_normalize_dep_token(dep_key), []):
@@ -1731,57 +1975,27 @@ def _dependency_graph_for_inventory(
                         continue
                 add_outgoing(dep_entry, "conditional_startup_map")
 
-        target_ports = set(_dep_process_ports(target))
-        target_mounts = set(_dep_process_mount_points(target))
+        target_ports = links.ports
+        target_mounts = links.mounts
         incoming_map: dict[str, dict] = {}
         for candidate in processes:
             candidate_name = str(candidate.get("process_name") or "")
-            if not candidate_name or candidate_name == target_proc_name:
+            if not candidate_name.strip() or candidate_name == target_proc_name:
                 continue
-            candidate_cfg = (
-                candidate.get("config")
-                if isinstance(candidate.get("config"), dict)
-                else {}
-            )
-            candidate_core_refs = sorted(
-                set(
-                    _dep_extract_refs_from_config(candidate_cfg)
-                    + [_normalize_dep_token(candidate.get("config_key") or "")]
-                )
-            )
-            linked_core = resolve_ref_entries(candidate_core_refs, candidate_core_refs)
-            if any(
-                str(entry.get("process_name") or "") == target_proc_name
-                for entry in linked_core
-            ):
+            other = self.references[id(candidate)]
+            if target_proc_name in other.core:
                 add_incoming(candidate, "core_service_fields")
                 continue
-            linked_wait_url = resolve_ref_entries(
-                _dep_extract_wait_refs(candidate_cfg.get("wait_for_url")),
-                candidate_core_refs,
-            )
-            if any(
-                str(entry.get("process_name") or "") == target_proc_name
-                for entry in linked_wait_url
-            ):
+            if target_proc_name in other.wait_url:
                 add_incoming(candidate, "wait_for_url")
                 continue
-            linked_wait_dir = resolve_ref_entries(
-                _dep_extract_wait_refs(candidate_cfg.get("wait_for_dir")),
-                candidate_core_refs,
-            )
-            if any(
-                str(entry.get("process_name") or "") == target_proc_name
-                for entry in linked_wait_dir
-            ):
+            if target_proc_name in other.wait_dir:
                 add_incoming(candidate, "wait_for_dir")
                 continue
-            wait_ports = _dep_extract_wait_ports(candidate_cfg.get("wait_for_url"))
-            if target_ports and any(port in target_ports for port in wait_ports):
+            if target_ports.intersection(other.wait_ports):
                 add_incoming(candidate, "wait_for_url")
                 continue
-            for raw_mount in candidate_cfg.get("wait_for_mounts") or []:
-                wait_mount = _dep_norm_path(raw_mount)
+            for wait_mount in other.wait_mounts or ():
                 if not wait_mount:
                     continue
                 if any(
@@ -1792,7 +2006,7 @@ def _dependency_graph_for_inventory(
                 ):
                     add_incoming(candidate, "wait_for_mounts")
                     break
-            wait_dirs = _dep_extract_wait_dirs(candidate_cfg.get("wait_for_dir"))
+            wait_dirs = other.wait_dirs
             if wait_dirs and any(
                 any(
                     wait_dir == mount_path
@@ -1804,11 +2018,7 @@ def _dependency_graph_for_inventory(
             ):
                 add_incoming(candidate, "wait_for_dir")
                 continue
-            for provider_entry, provider_reason in resolve_rclone_provider_entries(
-                candidate,
-                candidate_cfg,
-                (_dep_extract_refs_from_config(candidate_cfg) or [""])[0],
-            ):
+            for provider_entry, provider_reason in other.providers:
                 if str(provider_entry.get("process_name") or "") == target_proc_name:
                     add_incoming(candidate, provider_reason)
                     break
@@ -1819,12 +2029,7 @@ def _dependency_graph_for_inventory(
             ]:
                 add_incoming(candidate, "non_core_dependency_map")
                 continue
-            candidate_instance_deps = filter_conditional_deps_for_instance(
-                conditional_deps, candidate_key, candidate_cfg
-            )
-            candidate_conditional_deps = candidate_instance_deps.get(
-                candidate_key, set()
-            )
+            candidate_conditional_deps = other.conditional.get(candidate_key, set())
             if target_key in {
                 _normalize_dep_token(dep) for dep in candidate_conditional_deps
             }:
@@ -1842,19 +2047,7 @@ def _dependency_graph_for_inventory(
             key = _normalize_dep_token(entry.get("config_key") or "")
             state = _dep_state_for_entries([entry], status_by_process)
             reason_list = sorted(list(reasons or []))
-            strengths = {
-                DEPENDENCY_SIGNAL_STRENGTH.get(reason, "hard_configured")
-                for reason in reason_list
-            }
-            row_strength = (
-                "hard_runtime"
-                if "hard_runtime" in strengths
-                else (
-                    "hard_configured"
-                    if "hard_configured" in strengths
-                    else "soft_linkage"
-                )
-            )
+            row_strength = _graph_strength(reason_list)
             hard = row_strength in {"hard_runtime", "hard_configured"}
             return {
                 "process_name": proc_name,
@@ -1874,7 +2067,7 @@ def _dependency_graph_for_inventory(
             if (has_core_deps or has_non_core_deps or has_conditional_deps)
             else "dependency"
         )
-        static_dependencies = _effective_core_dependencies(target_key, target_config)
+        static_dependencies = core_entry["dependencies"]
 
         dependency_rows = []
         for dep_key in static_dependencies:
@@ -1994,6 +2187,220 @@ def _dependency_graph_for_inventory(
                     "strength": "hard_runtime",
                 }
             )
+
+        linked_outgoing_rows = [
+            entry_to_row(
+                entry, outgoing_reasons.get(str(entry.get("process_name") or ""), set())
+            )
+            for entry in outgoing_map.values()
+        ]
+        linked_incoming_rows = [
+            entry_to_row(
+                entry, incoming_reasons.get(str(entry.get("process_name") or ""), set())
+            )
+            for entry in incoming_map.values()
+        ]
+
+        if scope_mode == "all":
+            if target_key == "zilean":
+                for candidate in processes:
+                    candidate_key = _normalize_dep_token(
+                        candidate.get("config_key") or ""
+                    )
+                    if candidate_key in ZILEAN_OPTIONAL_LINK_KEYS:
+                        name = str(candidate.get("process_name") or "")
+                        if not any(
+                            row.get("process_name") == name
+                            for row in linked_incoming_rows
+                        ):
+                            linked_incoming_rows.append(
+                                {
+                                    "process_name": name,
+                                    "key": candidate_key,
+                                    "label": candidate.get("name")
+                                    or name
+                                    or candidate_key,
+                                    "state": _dep_state_for_entries(
+                                        [candidate], status_by_process
+                                    ),
+                                    "signals": ["zilean_optional_integration"],
+                                    "classification": "linkage",
+                                    "strength": "soft_linkage",
+                                }
+                            )
+            if target_key in ZILEAN_OPTIONAL_LINK_KEYS:
+                zilean_entries = by_config_key.get("zilean", [])
+                for entry in zilean_entries:
+                    name = str(entry.get("process_name") or "")
+                    if not any(
+                        row.get("process_name") == name for row in linked_outgoing_rows
+                    ):
+                        linked_outgoing_rows.append(
+                            {
+                                "process_name": name,
+                                "key": "zilean",
+                                "label": entry.get("name") or name or "zilean",
+                                "state": _dep_state_for_entries(
+                                    [entry], status_by_process
+                                ),
+                                "signals": ["zilean_optional_integration"],
+                                "classification": "linkage",
+                                "strength": "soft_linkage",
+                            }
+                        )
+            doc_links = DOCUMENTED_INTEGRATION_LINKS.get(target_key, [])
+            for link_key in doc_links:
+                link_norm = _normalize_dep_token(link_key)
+                for entry in by_config_key.get(link_norm, []):
+                    name = str(entry.get("process_name") or "")
+                    if not any(
+                        row.get("process_name") == name for row in linked_outgoing_rows
+                    ):
+                        linked_outgoing_rows.append(
+                            {
+                                "process_name": name,
+                                "key": link_norm,
+                                "label": entry.get("name") or name or link_key,
+                                "state": _dep_state_for_entries(
+                                    [entry], status_by_process
+                                ),
+                                "signals": ["documented_integration"],
+                                "classification": "linkage",
+                                "strength": "soft_linkage",
+                            }
+                        )
+            for source_key, link_targets in DOCUMENTED_INTEGRATION_LINKS.items():
+                if target_key not in [_normalize_dep_token(t) for t in link_targets]:
+                    continue
+                for entry in by_config_key.get(_normalize_dep_token(source_key), []):
+                    name = str(entry.get("process_name") or "")
+                    if not any(
+                        row.get("process_name") == name for row in linked_incoming_rows
+                    ):
+                        linked_incoming_rows.append(
+                            {
+                                "process_name": name,
+                                "key": _normalize_dep_token(source_key),
+                                "label": entry.get("name") or name or source_key,
+                                "state": _dep_state_for_entries(
+                                    [entry], status_by_process
+                                ),
+                                "signals": ["documented_integration"],
+                                "classification": "linkage",
+                                "strength": "soft_linkage",
+                            }
+                        )
+
+        nodes_map: dict[str, dict] = {}
+
+        def ensure_node(
+            process_name_value: str,
+            key_value: str = "",
+            label_value: str = "",
+            state_value: str = "",
+        ):
+            process_label = str(process_name_value or "").strip()
+            if not process_label:
+                return
+            if process_label in nodes_map:
+                return
+            normalized_key = _normalize_dep_token(key_value)
+            display = (
+                str(label_value).strip()
+                or CORE_SERVICE_NAMES.get(normalized_key)
+                or process_label
+            )
+            state = state_value or status_by_process.get(process_label) or "unknown"
+            nodes_map[process_label] = {
+                "id": process_label,
+                "process_name": process_label,
+                "key": normalized_key,
+                "label": display,
+                "state": _normalize_dep_token(state) or "unknown",
+            }
+
+        ensure_node(
+            target_proc_name,
+            target_key,
+            target.get("name")
+            or CORE_SERVICE_NAMES.get(target_key)
+            or target_proc_name,
+            status_by_process.get(target_proc_name) or "unknown",
+        )
+        linked_outgoing_keys = {
+            _normalize_dep_token(row.get("key") or "")
+            for row in linked_outgoing_rows
+            if row.get("key")
+        }
+        for row in dependency_rows:
+            starter_name = str(row.get("starter_process_name") or "")
+            if not starter_name:
+                continue
+            dep_key = _normalize_dep_token(row.get("key") or "")
+            if dep_key in linked_outgoing_keys:
+                continue
+            ensure_node(
+                starter_name,
+                row.get("key") or "",
+                row.get("label") or starter_name,
+                status_by_process.get(starter_name) or "unknown",
+            )
+        for row in linked_outgoing_rows + linked_incoming_rows:
+            ensure_node(
+                row.get("process_name") or "",
+                row.get("key") or "",
+                row.get("label") or "",
+                row.get("state") or "",
+            )
+
+        edges = []
+
+        def add_edge(source: str, target_name_value: str, signals: list[str]):
+            source_name = str(source or "").strip()
+            target_name_clean = str(target_name_value or "").strip()
+            if not source_name or not target_name_clean:
+                return
+            strength = _graph_strength(signals)
+            if scope_mode == "runtime" and strength == "soft_linkage":
+                return
+            edges.append(
+                {
+                    "source": source_name,
+                    "target": target_name_clean,
+                    "signals": sorted(set(signals)),
+                    "strength": strength,
+                    "classification": (
+                        "hard"
+                        if strength in {"hard_runtime", "hard_configured"}
+                        else "linkage"
+                    ),
+                }
+            )
+
+        # Edge direction is dependency -> dependent.
+        for row in linked_outgoing_rows:
+            add_edge(
+                row.get("process_name"), target_proc_name, row.get("signals") or []
+            )
+        for row in linked_incoming_rows:
+            add_edge(
+                target_proc_name, row.get("process_name"), row.get("signals") or []
+            )
+        for row in dependency_rows:
+            starter_name = str(row.get("starter_process_name") or "")
+            if not starter_name:
+                continue
+            dep_key = _normalize_dep_token(row.get("key") or "")
+            if dep_key in linked_outgoing_keys:
+                continue
+            add_edge(
+                starter_name,
+                target_proc_name,
+                row.get("signals") or ["core_service_map"],
+            )
+
+        if compact:
+            return {"nodes": list(nodes_map.values()), "edges": edges}
 
         dependent_rows = []
         dependent_keys = [
@@ -2223,229 +2630,6 @@ def _dependency_graph_for_inventory(
                     }
                 )
 
-        linked_outgoing_rows = [
-            entry_to_row(
-                entry, outgoing_reasons.get(str(entry.get("process_name") or ""), set())
-            )
-            for entry in outgoing_map.values()
-        ]
-        linked_incoming_rows = [
-            entry_to_row(
-                entry, incoming_reasons.get(str(entry.get("process_name") or ""), set())
-            )
-            for entry in incoming_map.values()
-        ]
-
-        if scope_mode == "all":
-            if target_key == "zilean":
-                for candidate in processes:
-                    candidate_key = _normalize_dep_token(
-                        candidate.get("config_key") or ""
-                    )
-                    if candidate_key in ZILEAN_OPTIONAL_LINK_KEYS:
-                        name = str(candidate.get("process_name") or "")
-                        if not any(
-                            row.get("process_name") == name
-                            for row in linked_incoming_rows
-                        ):
-                            linked_incoming_rows.append(
-                                {
-                                    "process_name": name,
-                                    "key": candidate_key,
-                                    "label": candidate.get("name")
-                                    or name
-                                    or candidate_key,
-                                    "state": _dep_state_for_entries(
-                                        [candidate], status_by_process
-                                    ),
-                                    "signals": ["zilean_optional_integration"],
-                                    "classification": "linkage",
-                                    "strength": "soft_linkage",
-                                }
-                            )
-            if target_key in ZILEAN_OPTIONAL_LINK_KEYS:
-                zilean_entries = by_config_key.get("zilean", [])
-                for entry in zilean_entries:
-                    name = str(entry.get("process_name") or "")
-                    if not any(
-                        row.get("process_name") == name for row in linked_outgoing_rows
-                    ):
-                        linked_outgoing_rows.append(
-                            {
-                                "process_name": name,
-                                "key": "zilean",
-                                "label": entry.get("name") or name or "zilean",
-                                "state": _dep_state_for_entries(
-                                    [entry], status_by_process
-                                ),
-                                "signals": ["zilean_optional_integration"],
-                                "classification": "linkage",
-                                "strength": "soft_linkage",
-                            }
-                        )
-            doc_links = DOCUMENTED_INTEGRATION_LINKS.get(target_key, [])
-            for link_key in doc_links:
-                link_norm = _normalize_dep_token(link_key)
-                for entry in by_config_key.get(link_norm, []):
-                    name = str(entry.get("process_name") or "")
-                    if not any(
-                        row.get("process_name") == name for row in linked_outgoing_rows
-                    ):
-                        linked_outgoing_rows.append(
-                            {
-                                "process_name": name,
-                                "key": link_norm,
-                                "label": entry.get("name") or name or link_key,
-                                "state": _dep_state_for_entries(
-                                    [entry], status_by_process
-                                ),
-                                "signals": ["documented_integration"],
-                                "classification": "linkage",
-                                "strength": "soft_linkage",
-                            }
-                        )
-            for source_key, link_targets in DOCUMENTED_INTEGRATION_LINKS.items():
-                if target_key not in [_normalize_dep_token(t) for t in link_targets]:
-                    continue
-                for entry in by_config_key.get(_normalize_dep_token(source_key), []):
-                    name = str(entry.get("process_name") or "")
-                    if not any(
-                        row.get("process_name") == name for row in linked_incoming_rows
-                    ):
-                        linked_incoming_rows.append(
-                            {
-                                "process_name": name,
-                                "key": _normalize_dep_token(source_key),
-                                "label": entry.get("name") or name or source_key,
-                                "state": _dep_state_for_entries(
-                                    [entry], status_by_process
-                                ),
-                                "signals": ["documented_integration"],
-                                "classification": "linkage",
-                                "strength": "soft_linkage",
-                            }
-                        )
-
-        nodes_map: dict[str, dict] = {}
-
-        def ensure_node(
-            process_name_value: str,
-            key_value: str = "",
-            label_value: str = "",
-            state_value: str = "",
-        ):
-            process_label = str(process_name_value or "").strip()
-            if not process_label:
-                return
-            if process_label in nodes_map:
-                return
-            normalized_key = _normalize_dep_token(key_value)
-            display = (
-                str(label_value).strip()
-                or CORE_SERVICE_NAMES.get(normalized_key)
-                or process_label
-            )
-            state = state_value or status_by_process.get(process_label) or "unknown"
-            nodes_map[process_label] = {
-                "id": process_label,
-                "process_name": process_label,
-                "key": normalized_key,
-                "label": display,
-                "state": _normalize_dep_token(state) or "unknown",
-            }
-
-        ensure_node(
-            target_proc_name,
-            target_key,
-            target.get("name")
-            or CORE_SERVICE_NAMES.get(target_key)
-            or target_proc_name,
-            status_by_process.get(target_proc_name) or "unknown",
-        )
-        linked_outgoing_keys = {
-            _normalize_dep_token(row.get("key") or "")
-            for row in linked_outgoing_rows
-            if row.get("key")
-        }
-        for row in dependency_rows:
-            starter_name = str(row.get("starter_process_name") or "")
-            if not starter_name:
-                continue
-            dep_key = _normalize_dep_token(row.get("key") or "")
-            if dep_key in linked_outgoing_keys:
-                continue
-            ensure_node(
-                starter_name,
-                row.get("key") or "",
-                row.get("label") or starter_name,
-                status_by_process.get(starter_name) or "unknown",
-            )
-        for row in linked_outgoing_rows + linked_incoming_rows:
-            ensure_node(
-                row.get("process_name") or "",
-                row.get("key") or "",
-                row.get("label") or "",
-                row.get("state") or "",
-            )
-
-        edges = []
-
-        def add_edge(source: str, target_name_value: str, signals: list[str]):
-            source_name = str(source or "").strip()
-            target_name_clean = str(target_name_value or "").strip()
-            if not source_name or not target_name_clean:
-                return
-            strengths = {
-                DEPENDENCY_SIGNAL_STRENGTH.get(signal, "hard_configured")
-                for signal in signals
-            }
-            strength = (
-                "hard_runtime"
-                if "hard_runtime" in strengths
-                else (
-                    "hard_configured"
-                    if "hard_configured" in strengths
-                    else "soft_linkage"
-                )
-            )
-            if scope_mode == "runtime" and strength == "soft_linkage":
-                return
-            edges.append(
-                {
-                    "source": source_name,
-                    "target": target_name_clean,
-                    "signals": sorted(set(signals)),
-                    "strength": strength,
-                    "classification": (
-                        "hard"
-                        if strength in {"hard_runtime", "hard_configured"}
-                        else "linkage"
-                    ),
-                }
-            )
-
-        # Edge direction is dependency -> dependent.
-        for row in linked_outgoing_rows:
-            add_edge(
-                row.get("process_name"), target_proc_name, row.get("signals") or []
-            )
-        for row in linked_incoming_rows:
-            add_edge(
-                target_proc_name, row.get("process_name"), row.get("signals") or []
-            )
-        for row in dependency_rows:
-            starter_name = str(row.get("starter_process_name") or "")
-            if not starter_name:
-                continue
-            dep_key = _normalize_dep_token(row.get("key") or "")
-            if dep_key in linked_outgoing_keys:
-                continue
-            add_edge(
-                starter_name,
-                target_proc_name,
-                row.get("signals") or ["core_service_map"],
-            )
-
         parallel_groups = []
         pre_members = []
         core_members = [target_proc_name] if target_proc_name else []
@@ -2530,7 +2714,7 @@ def _dependency_graph_for_inventory(
                     }
                     for key in CORE_SERVICE_DEPENDENCIES.keys()
                 ],
-                "processes": processes if include_process_configs else [],
+                "processes": processes,
                 "statuses": status_by_process,
                 "startup_order": startup_order,
                 "dependency_rows": dependency_rows,
@@ -2546,22 +2730,6 @@ def _dependency_graph_for_inventory(
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
         )
-    except HTTPException:
-        raise
-
-
-@process_router.get("/dependency-graph")
-def dependency_graph(
-    process_name: str = Query(..., description="The process name to analyze"),
-    scope: str = Query(
-        "runtime",
-        description="Graph detail scope: runtime (hard runtime + hard configured) or all (includes soft linkage).",
-    ),
-    api_state=Depends(get_api_state),
-    logger=Depends(get_logger),
-    current_user: str = Depends(get_optional_current_user),
-):
-    return _dependency_graph_for_inventory(process_name, scope, api_state)
 
 
 @process_router.get("/dependency-graph/all")
@@ -2574,13 +2742,8 @@ def all_dependency_graph(
     logger=Depends(get_logger),
     current_user: str = Depends(get_optional_current_user),
 ):
-    scope_mode = str(scope or "runtime").strip().lower()
-    if scope_mode not in {"runtime", "all"}:
-        raise HTTPException(status_code=400, detail="scope must be 'runtime' or 'all'")
-
-    # Each target graph scans the configured inventory. The cap bounds the
-    # target/inventory pairs to 256 * 256 (65,536) and rejects oversized custom
-    # inventories before any pairwise graph work begins.
+    scope_mode = _dependency_scope(scope)
+    # Keep the fork's original limit before indexing the shared inventory.
     processes = _collect_process_entries(include_versions=False)
     if len(processes) > MAX_DEPENDENCY_GRAPH_PROCESS_COUNT:
         raise HTTPException(
@@ -2591,21 +2754,8 @@ def all_dependency_graph(
             ),
         )
 
-    conditional_deps = build_conditional_dependency_map(
-        lambda key: CONFIG_MANAGER.config.get(key, {})
-    )
-    statuses = {
-        str(entry.get("process_name") or "")
-        .strip(): str(
-            api_state.get_status(str(entry.get("process_name") or "").strip())
-            if api_state
-            else "unknown"
-        )
-        .lower()
-        for entry in processes
-        if str(entry.get("process_name") or "").strip()
-    }
-
+    inventory = _DependencyGraph(processes, api_state)
+    statuses = inventory.status_by_process
     nodes_by_id: dict[str, dict] = {}
     for entry in processes:
         process_name = str(entry.get("process_name") or "").strip()
@@ -2622,16 +2772,10 @@ def all_dependency_graph(
         }
 
     edge_signals: dict[tuple[str, str], set[str]] = {}
-    for process_name in nodes_by_id:
-        graph = _dependency_graph_for_inventory(
-            process_name,
-            scope_mode,
-            api_state,
-            process_entries=processes,
-            conditional_deps=conditional_deps,
-            statuses=statuses,
-            include_process_configs=False,
-        )
+    for entry in processes:
+        if not str(entry.get("process_name") or "").strip():
+            continue
+        graph = inventory.resolve(entry, scope_mode, compact=True)
         for edge in graph.get("edges", []):
             source = str(edge.get("source") or "").strip()
             target = str(edge.get("target") or "").strip()
@@ -2645,17 +2789,7 @@ def all_dependency_graph(
 
     edges = []
     for (source, target), signals in sorted(edge_signals.items()):
-        strengths = {
-            DEPENDENCY_SIGNAL_STRENGTH.get(signal, "hard_configured")
-            for signal in signals
-        }
-        strength = (
-            "hard_runtime"
-            if "hard_runtime" in strengths
-            else (
-                "hard_configured" if "hard_configured" in strengths else "soft_linkage"
-            )
-        )
+        strength = _graph_strength(signals)
         if scope_mode == "runtime" and strength == "soft_linkage":
             continue
         edges.append(
@@ -3531,11 +3665,15 @@ def _build_update_notice_entry(status: dict, process_entry: dict | None = None) 
     process_name = status.get("process_name") or process_entry.get("process_name")
     display_name = process_entry.get("name") or process_name
     available_version = status.get("available_version") or status.get("current_version")
+    notice_version = status.get("major_update_version") or available_version
+    release_tag = status.get("release_tag")
+    if release_tag == f"v{notice_version}":
+        notice_version = release_tag
     repo_url = process_entry.get("repo_url")
     notes_url, notes_label = _update_notes_target(
         repo_url,
         status.get("previous_version") or status.get("current_version"),
-        available_version,
+        notice_version,
     )
     dev_build_notice = notes_label == "View dev build"
     release_url = (
@@ -3546,7 +3684,7 @@ def _build_update_notice_entry(status: dict, process_entry: dict | None = None) 
     )
     entry = {
         "id": status.get("id")
-        or f"{process_name}:{status.get('status')}:{available_version or status.get('checked_at')}",
+        or f"{process_name}:{status.get('status')}:{notice_version or status.get('checked_at')}",
         "preference_key": update_notice_preference_key(status, process_entry),
         "type": status.get("type")
         or (
@@ -3562,6 +3700,8 @@ def _build_update_notice_entry(status: dict, process_entry: dict | None = None) 
         "current_version": status.get("current_version"),
         "previous_version": status.get("previous_version"),
         "available_version": available_version,
+        "major_update_available": bool(status.get("major_update_available")),
+        "major_update_version": status.get("major_update_version"),
         "releases_behind": status.get("releases_behind"),
         "configured_target_kind": status.get("configured_target_kind"),
         "configured_target_installed": status.get("configured_target_installed"),
@@ -3679,8 +3819,18 @@ async def update_install(
             bool(request.allow_override),
             request.target,
             request.protection_override,
+            **(
+                {"confirm_major_version": request.confirm_major_version}
+                if getattr(request, "confirm_major_version", None)
+                else {}
+            ),
         ),
     )
+    if payload.get("reason") in {
+        "major_update_confirmation_required",
+        "major_update_target_changed",
+    }:
+        raise HTTPException(status_code=409, detail=payload)
     record_diagnostic_event(
         "update_install",
         "Manual update install completed through the DUMB API",
@@ -4832,6 +4982,13 @@ def apply_service_options(
         live_config = find_service_config(CONFIG_MANAGER.config, process_name)
         if isinstance(live_config, dict):
             config_block = live_config
+    if service_key == "chaptarr":
+        from utils.chaptarr_connections import validate_options
+
+        try:
+            options = validate_options(config_block, options)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
     if service_key == "whisparr":
         from utils.whisparr_profiles import plan_whisparr_profile
         from utils.whisparr_settings import (
@@ -5238,7 +5395,7 @@ def _find_free_port(start_port: int, used_ports: set[int], service_key: str) -> 
     if service_key in SERVICE_PORT_RANGES:
         low, high = SERVICE_PORT_RANGES[service_key]
     port = max(start_port, low) if low is not None else start_port
-    while True:
+    while port <= 65535:
         if (
             port not in used_ports
             and _is_port_available(port)
@@ -5248,6 +5405,7 @@ def _find_free_port(start_port: int, used_ports: set[int], service_key: str) -> 
         if high is not None and port > high:
             high = None
         port += 1
+    raise HTTPException(409, "No higher TCP port is available. Choose a lower port.")
 
 
 def _normalize_dep_token(value: Any) -> str:
@@ -5312,6 +5470,19 @@ def _dep_norm_path(path: str) -> str:
     if value == ".":
         return ""
     return value.rstrip("/") or "/"
+
+
+def _dep_wait_mounts(value: Any) -> list[str] | None:
+    """None marks a malformed target; never turn invalid input into links."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)) or not all(
+        isinstance(path, str) for path in value
+    ):
+        return None
+    return [_dep_norm_path(path) for path in value]
 
 
 def _dep_extract_refs_from_config(config: dict) -> list[str]:
@@ -5597,6 +5768,26 @@ def _reserve_config_port(
         CONFIG_MANAGER.save_config()
 
 
+@_configuration_write
+def _reserve_infinidysk_ports(used_ports, logger, is_running):
+    # Resolve the live singleton under the same lock used for publication.
+    service = CONFIG_MANAGER.config["infinidysk"]
+    changed = reserve_listener_ports(
+        service,
+        lambda field, desired: _reserve_port(
+            used_ports,
+            desired,
+            "infinidysk",
+            f"infinidysk:{field}",
+            logger,
+            label=field.removesuffix("_port"),
+            allow_in_use_for_owner=is_running,
+        ),
+    )
+    if changed:
+        CONFIG_MANAGER.save_config()
+
+
 def _seed_used_ports(config: dict, used_ports: dict[int, str], logger=None) -> None:
     """
     Seed port ownership from enabled configs to avoid global collisions.
@@ -5637,8 +5828,8 @@ def _seed_used_ports(config: dict, used_ports: dict[int, str], logger=None) -> N
 
         if cfg.get("enabled"):
             if key == "infinidysk":
-                _add(cfg.get("frontend_port"), "infinidysk:frontend_port")
-                _add(cfg.get("backend_port"), "infinidysk:backend_port")
+                for field in listener_fields(cfg):
+                    _add(cfg.get(field), f"infinidysk:{field}")
             if key == "silo":
                 for field in ("jellyfin_port", "audiobookshelf_port"):
                     _add(cfg.get(field), f"silo:{field}")
@@ -5785,24 +5976,7 @@ def _start_optional_service(
         opt_key, opt_cfg, "port", used_ports, logger, allow_in_use_for_owner=is_running
     )
     if opt_key == "infinidysk":
-        _reserve_config_port(
-            "infinidysk",
-            opt_cfg,
-            "frontend_port",
-            used_ports,
-            logger,
-            label="frontend",
-            allow_in_use_for_owner=is_running,
-        )
-        _reserve_config_port(
-            "infinidysk",
-            opt_cfg,
-            "backend_port",
-            used_ports,
-            logger,
-            label="backend",
-            allow_in_use_for_owner=is_running,
-        )
+        _reserve_infinidysk_ports(used_ports, logger, is_running)
 
     logger.info(f"Starting optional service: {proc}")
     _ensure_optional_process_running(
@@ -6891,24 +7065,7 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
                             allow_in_use_for_owner=is_running,
                         )
                 if config_key == "infinidysk":
-                    _reserve_config_port(
-                        "infinidysk",
-                        core_cfg,
-                        "frontend_port",
-                        used_ports,
-                        logger,
-                        label="frontend",
-                        allow_in_use_for_owner=is_running,
-                    )
-                    _reserve_config_port(
-                        "infinidysk",
-                        core_cfg,
-                        "backend_port",
-                        used_ports,
-                        logger,
-                        label="backend",
-                        allow_in_use_for_owner=is_running,
-                    )
+                    _reserve_infinidysk_ports(used_ports, logger, is_running)
                 auto_up = core_cfg.get("auto_update", False)
                 if not wait_for_process_running(api_state, proc_name):
                     p, err = updater.auto_update(proc_name, enable_update=auto_up)
@@ -6954,7 +7111,8 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
                     oc = config[opt]
                     merged_options = {}
                     if (
-                        core_service.service_options
+                        opt != "chaptarr"
+                        and core_service.service_options
                         and opt in core_service.service_options
                     ):
                         merged_options.update(core_service.service_options[opt])
@@ -7341,6 +7499,13 @@ async def get_optional_services(
             )
         if key == "chaptarr":
             option_descriptions.update(
+                core_service="Choose one managed download service. Leave blank to keep Chaptarr manual, even when other services are enabled.",
+                audiobook_category="Separate category for audiobooks. Use letters, numbers, hyphens or underscores.",
+                ebook_category="Distinct download category for ebooks.",
+                audiobook_root="Optional existing audiobook directory. Use the same path for both formats for a mixed library.",
+                ebook_root="Optional existing ebook directory. Leave both roots blank with a core selected to create a shared book directory.",
+                use_audiobookshelf="Offer a verified connection to matching Audiobookshelf book folders during setup.",
+                use_prowlarr="Allow selecting Chaptarr in an exact Prowlarr assignment during setup.",
                 postgres_enabled="Use DUMB-managed local PostgreSQL for Chaptarr main, log and cache stores. Existing SQLite libraries require guided migration. Native staging remains local SQLite; external PostgreSQL settings are preserved, not adopted.",
                 postgres_main_db="Distinct managed Chaptarr main database; empty uses native/default chaptarr-main.",
                 postgres_log_db="Distinct managed Chaptarr log database; empty uses native/default chaptarr-log.",
@@ -7590,6 +7755,10 @@ def create_kometa_instance(
 async def get_capabilities(current_user: str = Depends(get_optional_current_user)):
     return {
         **versioned_capabilities(get_project_version(pyproject_file())),
+        "dependency_graph_aggregate": True,
+        "dependency_graph_aggregate_protocol": 1,
+        # This fork exposes the setup registry, not the revisioned Arr snapshot.
+        "external_arr_registry_status": True,
         "external_connections": True,
         "external_connections_protocol": 1,
         "external_connection_families": EXTERNAL_CONNECTION_FAMILIES,
@@ -7598,6 +7767,8 @@ async def get_capabilities(current_user: str = Depends(get_optional_current_user
         "external_connection_activity_protocol": 1,
         "external_connection_mappings": True,
         "external_connection_mappings_protocol": 1,
+        "external_connection_admin": True,
+        "external_connection_admin_protocol": 1,
         "security_monitoring": True,
         "security_monitoring_protocol": 1,
         "external_connection_edit": True,
@@ -7606,13 +7777,18 @@ async def get_capabilities(current_user: str = Depends(get_optional_current_user
         "notice_preferences_protocol": 1,
         "setup_arrangements": True,
         "setup_library_path_browser": True,
+        "external_connection_transfer": True,
+        "external_connection_transfer_protocol": 1,
         "setup_infinidysk_runtime_choices": True,
         "setup_infinidysk_runtime_protocol": 1,
         "optional_only_onboarding": True,
         "optional_service_options": True,
         "kometa_instances": True,
         "kometa_onboarding_instances": True,
+        "remote_agents": True,
+        "remote_agents_protocol": 1,
         "manual_update_check": True,
+        "major_update_confirmation": True,
         "dashboard_bulk_updates": True,
         "update_timing_metrics": True,
         "transactional_service_installs": True,

@@ -17,6 +17,7 @@ from api.routers.external_connections import (
     _principal,
 )
 from utils import external_connection_policy as policy
+from utils.external_arr_refresh import cancel_refresh
 from utils.external_credentials import (
     CredentialStore,
     CredentialError,
@@ -29,6 +30,7 @@ from utils.external_enrollment import (
     _inspect,
 )
 from utils.external_mapping_policy import declarations, references
+from utils.external_metadata import credential_spans
 from utils.external_registry import ExternalRegistry, RegistryConflict
 
 edit_router = APIRouter(route_class=PrivateRoute)
@@ -71,7 +73,7 @@ def _row(request, identifier):
 
 def _fields(row, edit):
     if edit is None:
-        return row.label, row.url, row.allow_private, row.verify_tls, None
+        return row.label, row.url, row.allow_private, row.verify_tls, None, False
     changing = bool(edit.model_fields_set & {"url", "allow_private", "verify_tls"})
     if changing and (
         edit.url is None
@@ -116,11 +118,12 @@ def _fields(row, edit):
         edit.allow_private if changing else row.allow_private,
         edit.verify_tls if changing else row.verify_tls,
         key,
+        changing,
     )
 
 
 def _observe(access, row, fields, secret):
-    label, url, private, tls, key = fields
+    label, url, private, tls, key, _ = fields
     observation = None
 
     def check(credential):
@@ -188,16 +191,53 @@ class Reviews:
             or not hmac.compare_digest(review[1], self.binding(principal, row, fields))
         ):
             raise RegistryConflict("Review the connection again.")
+        if not cancel_refresh(row.id, row.revision):
+            raise RegistryConflict("A connection check is draining. Retry the edit.")
         del self.pending[token]
         if _observe(access, row, fields, self.secret) != review[2]:
             raise RegistryConflict("The application changed.")
-        label, url, private, tls, key = fields
+        label, url, private, tls, key, explicit_target = fields
 
-        def stage(updated):
+        def check_previous(previous, published, inventory, hold):
+            if not published and not explicit_target:
+                raise HTTPException(
+                    422,
+                    "Re-enter the full address, trust settings and credentials to recover this connection.",
+                )
+            for item in inventory:
+                if not published and item.id != row.id:
+                    # The missing key cannot prove any peer clean. Require
+                    # independent full review, even if another edit intervenes.
+                    hold(item.id, "definition")
+                if previous is None:
+                    continue
+                for field in ("label", "url"):
+                    spans = credential_spans(
+                        row.service_key, previous, getattr(item, field)
+                    )
+                    if not spans:
+                        continue
+                    if item.id == row.id or not explicit_target:
+                        raise HTTPException(
+                            422,
+                            "Remove credentials from saved names and addresses before rotation.",
+                        )
+                    # A full edit can break a cycle of crossed legacy keys.
+                    # The other field must be replaced before any export.
+                    hold(item.id, field, spans)
+
+        def stage(updated, inventory, hold):
             if time.monotonic() >= review[0]:
                 raise RegistryConflict("Review expired.")
             return CredentialStore(policy.ROOT / "credentials").stage_edit(
-                access, row.id, row.revision, updated.revision, key
+                access,
+                row.id,
+                row.revision,
+                updated.revision,
+                key,
+                check_previous=lambda previous, published: check_previous(
+                    previous, published, inventory, hold
+                ),
             )
 
         record = ExternalRegistry(policy.ROOT / "registry").revise(
@@ -207,6 +247,7 @@ class Reviews:
             allow_private=private,
             verify_tls=tls,
             prepare=stage,
+            full_review=explicit_target,
         )
         return EnrollmentReceipt(record.id, record.revision, record.service_key)
 
