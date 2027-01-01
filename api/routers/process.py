@@ -45,6 +45,7 @@ from utils.startup_readiness import startup_attempt_scope, valid_startup_id
 from utils.runtime_paths import pyproject_file
 from utils.arrangement_catalog import service_metadata
 from utils.external_families import FAMILIES as EXTERNAL_CONNECTION_FAMILIES
+from utils.external_arr_snapshot import snapshot_source_configured
 from utils.dependency_map import (
     build_conditional_dependency_map,
     filter_conditional_deps_for_instance,
@@ -1443,13 +1444,13 @@ def fetch_processes(
         raise
 
 
-@process_router.get("/external-arr-services")
+@process_router.get("/external-arr-registry-status")
 def get_external_arr_services(
     response: Response,
     coordinator=Depends(_get_setup_coordinator_for_external_arr_services),
     current_user: str = Depends(get_optional_current_user),
 ):
-    """Return a private snapshot of registered external Arr services.
+    """Return the fork registry projection, distinct from revisioned Arr status.
 
     Each service includes cached connection status, version, freshness, and a
     health summary with status, check time, and counts by severity. Raw health
@@ -7752,7 +7753,9 @@ def create_kometa_instance(
 
 
 @process_router.get("/capabilities")
-async def get_capabilities(current_user: str = Depends(get_optional_current_user)):
+async def get_capabilities(
+    request: Request, current_user: str = Depends(get_optional_current_user)
+):
     return {
         **versioned_capabilities(get_project_version(pyproject_file())),
         "dependency_graph_aggregate": True,
@@ -7761,6 +7764,7 @@ async def get_capabilities(current_user: str = Depends(get_optional_current_user
         "external_arr_registry_status": True,
         "external_connections": True,
         "external_connections_protocol": 1,
+        "external_arr_status_snapshot": snapshot_source_configured(request.app),
         "external_connection_families": EXTERNAL_CONNECTION_FAMILIES,
         "external_connection_families_protocol": 1,
         "external_connection_activity": True,
