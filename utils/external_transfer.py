@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from utils.external_credentials import CredentialError
-from utils.external_metadata import credential_in_metadata
+from utils.external_metadata import credential_in_metadata, unsafe_connection_label
 from utils.external_registry import (
     InvalidRegistration,
     RegistryConflict,
@@ -35,6 +35,12 @@ class TransferError(ValueError):
     """No user input or decrypted data in the error."""
 
 
+class UnsafeExportLabel(TransferError):
+    """A saved display name needs review before it can be exported."""
+
+    detail = "Review the saved connection labels before exporting."
+
+
 def _cipher(passphrase, salt):
     if not isinstance(passphrase, str) or not 12 <= len(passphrase) <= 256:
         raise TransferError("Use a passphrase of 12 to 256 characters.")
@@ -42,18 +48,26 @@ def _cipher(passphrase, salt):
     return AESGCM(kdf.derive(passphrase.encode()))
 
 
-def _validated(definitions):
+def _validated(definitions, *, restoring=False):
     if not isinstance(definitions, list) or len(definitions) > 32:
         raise TransferError("Invalid definition list.")
     destinations = set()
-    for item in definitions:
+    reviewed = []
+    for position, item in enumerate(definitions, 1):
         if not isinstance(item, dict) or set(item) != _FIELDS:
             raise TransferError("Unsupported connection definition.")
         destination = validate_registration(**item)
+        if unsafe_connection_label(item["label"]):
+            if not restoring:
+                raise UnsafeExportLabel(UnsafeExportLabel.detail)
+            # An older authenticated archive may predate label protection.
+            # Preserve unrelated definitions and validate every destination.
+            item = {**item, "label": f"External service {position}"}
         if destination in destinations:
             raise TransferError("Duplicate external destination.")
         destinations.add(destination)
-    return definitions
+        reviewed.append(item)
+    return reviewed
 
 
 def _check_retained(access, credentials, row, values):
@@ -109,7 +123,7 @@ def restore_definitions(access, archive, passphrase):
         data = _cipher(passphrase, packed[:16]).decrypt(
             packed[16:28], packed[28:], _HEADER
         )
-        return _validated(json.loads(data.decode()))
+        return _validated(json.loads(data.decode()), restoring=True)
     except (InvalidTag, InvalidRegistration, ValueError, TypeError, RecursionError):
         pass
     raise TransferError(
@@ -196,7 +210,7 @@ def setup_definitions(access, plan_id):
                 # incompatible record or discard unrelated eligible entries.
                 continue
             host = urlsplit(url).hostname
-            if "://" in label or (
+            if unsafe_connection_label(label) or (
                 host
                 and ("." in host or ":" in host)
                 and host.casefold().rstrip(".") in label.casefold()

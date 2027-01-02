@@ -64,6 +64,45 @@ class TransferTests(unittest.TestCase):
                 transfer.restore_definitions(self.manager, archive, passphrase)
             self.assertIsNone(failure.exception.__context__)
 
+    def test_legacy_credential_shaped_labels_require_review_before_export(self):
+        row = self.store.register(
+            "radarr", "api_key=unrelated-marker", "https://media.example.org"
+        )
+        self.credentials.create(
+            self.manager, row.id, row.revision, "fixture-access-value"
+        )
+        with self.assertRaises(transfer.TransferError) as failure:
+            transfer.export_definitions(
+                self.manager, self.store, self.password, credentials=self.credentials
+            )
+        self.assertNotIn("unrelated-marker", str(failure.exception))
+        self.assertEqual(self.store.list(), (row,))
+
+    def test_restore_redacts_legacy_label_without_losing_other_definitions(self):
+        for name, label in (
+            ("one", "RADARR_API_KEY=unrelated-marker"),
+            ("two", "Movies"),
+        ):
+            row = self.store.register(
+                "radarr", label, f"https://media.example.org/{name}"
+            )
+            self.credentials.create(
+                self.manager, row.id, row.revision, "fixture-access-value"
+            )
+        # Simulate a genuine older export before inspecting the restore path.
+        with patch.object(transfer, "unsafe_connection_label", return_value=False):
+            archive = transfer.export_definitions(
+                self.manager, self.store, self.password, credentials=self.credentials
+            )
+        restored = transfer.restore_definitions(self.manager, archive, self.password)
+        self.assertEqual(len(restored), 2)
+        self.assertNotIn("unrelated-marker", repr(restored))
+        by_url = {item["url"]: item["label"] for item in restored}
+        self.assertEqual(by_url["https://media.example.org/two"], "Movies")
+        self.assertRegex(
+            by_url["https://media.example.org/one"], r"^External service [12]$"
+        )
+
     def test_export_refuses_unverifiable_or_credential_bearing_destinations(self):
         from utils.external_families import form_secret
 
@@ -340,6 +379,9 @@ class TransferTests(unittest.TestCase):
             self.assertEqual(
                 [item["label"] for item in definitions], ["one", "X" * 120]
             )
+            first["label"] = "Bearer unrelated-marker"
+            self.assertEqual(review()[0][0]["label"], "one")
+            first["label"] = "   "
             for field in ("url", "label"):
                 previous = first[field]
                 first[field] += "third-key"
@@ -636,6 +678,7 @@ if __name__ == "__main__":
                 assert "no-store" in busy.headers["cache-control"]
         finally:
             store.close()
+        original_url = source["url"]
         source["url"] += "/%73ealed-key"
         TransferTests.publish(transfer.SETUP_DIRECTORY, plan, payload)
         refused = post("/setup", json={"plan_id": plan})
@@ -653,24 +696,36 @@ if __name__ == "__main__":
         assert post("/export", json={"passphrase": "too short"}).status_code == 422
         assert not any((root / "registry").iterdir())
 
-        # A real, valid archive can exceed the generic connection request cap.
         registry = ExternalRegistry(root / "registry")
+        manager = ExternalAccess(True, True, manage=True)
+        key_store = CredentialStore(root / "credentials")
+        legacy = registry.register("radarr", "Key: unrelated-marker", original_url)
+        key_store.create(manager, legacy.id, legacy.revision, "fixture-access-value")
+        refused = post("/export", json=body)
+        assert refused.status_code == 409
+        assert refused.json() == {
+            "detail": "Review the saved connection labels before exporting."
+        }
+        assert "no-store" in refused.headers["cache-control"]
+        assert registry.list() == (legacy,)
+        key_store.ensure_revoked(manager, legacy.id, legacy.revision)
+        registry.remove(legacy.id, legacy.revision)
+
+        # A real, valid archive can exceed the generic connection request cap.
         for index in range(32):
             row = registry.register(
                 "sonarr",
                 f"Series {index}",
                 f"https://archive{index}.example.org/" + "x" * 1980,
             )
-            manager = ExternalAccess(True, True, manage=True)
-            CredentialStore(root / "credentials").create(
-                manager, row.id, row.revision, "unique-fixture-key"
-            )
+            key_store.create(manager, row.id, row.revision, "unique-fixture-key")
         archive = post("/export", json=body).json()["archive"]
-        CredentialStore(root / "credentials").ensure_revoked(
-            manager, row.id, row.revision
-        )
+        key_store.ensure_revoked(manager, row.id, row.revision)
         blocked = post("/export", json=body)
         assert blocked.status_code == 409 and "archive" not in blocked.json()
+        assert blocked.json()["detail"] == (
+            "Check saved addresses and credentials before exporting."
+        )
         assert "unique-fixture-key" not in blocked.text
         assert 32768 < len(archive) < transfer.MAX_ARCHIVE
         restored = post("/restore", json={**body, "archive": archive})

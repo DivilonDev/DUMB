@@ -15,6 +15,7 @@ from utils.external_registry import ExternalRegistry
 from utils.external_transfer import (
     MAX_ARCHIVE,
     TransferError,
+    UnsafeExportLabel,
     export_definitions,
     restore_definitions,
     setup_definitions,
@@ -82,6 +83,8 @@ def export(body: BackupInput, credentials: Bearer):
                     credentials=CredentialStore(policy.ROOT / "credentials"),
                 )
             }
+        except UnsafeExportLabel:
+            raise HTTPException(409, UnsafeExportLabel.detail) from None
         except TransferError:
             raise HTTPException(
                 409, "Check saved addresses and credentials before exporting."
